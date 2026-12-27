@@ -45,16 +45,9 @@ extern "C" {
     pub fn sk_hostname(buf: *mut u8, cap: usize) -> c_int;
 }
 
-#[cfg(target_os = "linux")]
-extern "C" {
-    pub fn sk_win_open2(width: c_int, height: c_int, title: *const c_char, flags: c_int) -> c_int;
-    pub fn sk_dec_open(use_vaapi: c_int) -> c_int;
-    pub fn sk_win_wait(timeout_ms: c_int) -> c_int;
-    pub fn sk_input_take(buf: *mut u8, cap_events: usize) -> c_int;
-    pub fn sk_decode(data: *const u8, len: usize, decode_us: *mut u32) -> c_int;
-    pub fn sk_present(present_us: *mut u32) -> c_int;
-    pub fn sk_close();
-}
+/// The Linux viewer glue (window, input, decode, drawing), in Rust.
+#[cfg(all(target_os = "linux", feature = "platform"))]
+pub mod glue_linux;
 
 pub fn now_us() -> u64 { unsafe { sk_now_us() } }
 pub fn mono_us() -> u64 { unsafe { sk_mono_us() } }
@@ -136,6 +129,22 @@ pub struct Params { pub width: u16, pub height: u16, pub fps: u16, pub kbps: u32
 #[repr(C)]
 struct PollFd { fd: c_int, events: i16, revents: i16 }
 extern "C" { fn poll(fds: *mut PollFd, nfds: std::os::raw::c_ulong, timeout_ms: c_int) -> c_int; }
+
+extern "C" { fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int; }
+use std::os::raw::c_void;
+
+/// Marks the socket's traffic as interactive video, so Wi-Fi sends it ahead of bulk traffic (WMM).
+/// Off unless SK_QOS=1: on a quiet LAN it changed nothing (63.1 ms with, 63.1 ms without, three runs
+/// each), so it stays opt-in for crowded networks. Returns whether the mark was set.
+pub fn mark_interactive(fd: c_int) -> bool {
+    if !std::env::var("SK_QOS").is_ok_and(|v| v == "1") { return false; }
+    // macOS: SO_NET_SERVICE_TYPE = interactive video. Linux: IP_TOS = CS4, which Wi-Fi maps to the video class.
+    #[cfg(target_os = "macos")]
+    let (level, name, value): (c_int, c_int, c_int) = (0xffff, 0x1116, 3);
+    #[cfg(not(target_os = "macos"))]
+    let (level, name, value): (c_int, c_int, c_int) = (0, 1, 0x80);
+    unsafe { setsockopt(fd, level, name, &value as *const c_int as *const c_void, 4) == 0 }
+}
 
 /// Sleeps until the socket has a datagram or the timeout passes.
 pub fn wait_readable(fd: c_int, timeout_ms: i32) {

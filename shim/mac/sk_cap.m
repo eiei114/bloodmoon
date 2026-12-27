@@ -157,9 +157,11 @@ int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
             fprintf(stderr, "sk: no display (screen recording permission?): %s\n", err.localizedDescription.UTF8String ?: "timeout");
             return -1;
         }
-        const void *sk[] = { kVTVideoEncoderSpecification_EnableLowLatencyRateControl };
-        const void *sv[] = { kCFBooleanTrue };
-        CFDictionaryRef spec = CFDictionaryCreate(NULL, sk, sv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFMutableDictionaryRef spec = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(spec, kVTVideoEncoderSpecification_EnableLowLatencyRateControl, kCFBooleanTrue);
+        int require_hw = getenv("SK_VT_HW") ? atoi(getenv("SK_VT_HW")) : 0;
+        CFMutableDictionaryRef hw_spec = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (require_hw) CFDictionarySetValue(hw_spec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
         g_h264 = getenv("SK_VT_CODEC") && !strcmp(getenv("SK_VT_CODEC"), "h264");
         CMVideoCodecType codec = g_h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC;
         // Defaults follow what measured fastest here (and what Sunshine does on Apple silicon): standard rate
@@ -173,7 +175,7 @@ int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
         CFRelease(spec);
         if (s != noErr) {
             if (llrc) fprintf(stderr, "sk: low-latency rate control unavailable (%d), using the default\n", (int)s);
-            s = VTCompressionSessionCreate(NULL, width, height, codec, NULL, NULL, NULL, sk_vt_out, NULL, &g_vt);
+            s = VTCompressionSessionCreate(NULL, width, height, codec, hw_spec, NULL, NULL, sk_vt_out, NULL, &g_vt);
         }
         if (s != noErr) { fprintf(stderr, "sk: encoder create failed (%d)\n", (int)s); return -2; }
         // Frames arrive slower than the timeline says, so scale the session bitrate to land on the requested one.
@@ -190,6 +192,14 @@ int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
         sk_set(kVTCompressionPropertyKey_ExpectedFrameRate, nFps);
         sk_set(kVTCompressionPropertyKey_MaxKeyFrameInterval, nGop);
         CFRelease(nBps); CFRelease(nFps); CFRelease(nGop); CFRelease(nZero);
+        if (getenv("SK_VT_DRL") && atoi(getenv("SK_VT_DRL"))) {
+            int64_t bytes = (int64_t)bps * 3 / 2 / 8, one = 1;
+            CFNumberRef nb = CFNumberCreate(NULL, kCFNumberSInt64Type, &bytes), ns = CFNumberCreate(NULL, kCFNumberSInt64Type, &one);
+            const void *lv[] = { nb, ns };
+            CFArrayRef limits = CFArrayCreate(NULL, lv, 2, &kCFTypeArrayCallBacks);
+            sk_set(kVTCompressionPropertyKey_DataRateLimits, limits);
+            CFRelease(limits); CFRelease(nb); CFRelease(ns);
+        }
         VTCompressionSessionPrepareToEncodeFrames(g_vt);
 
         g_queue = dispatch_queue_create("sk.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
@@ -197,9 +207,12 @@ int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         cfg.width = width; cfg.height = height;
-        cfg.minimumFrameInterval = CMTimeMake(1, fps);
+        // Slightly under the frame interval. At exactly 1/fps the window server suppresses frames that
+        // arrive a hair early, and each suppressed frame shows up one display refresh late (the same
+        // discipline Sunshine and OBS follow). SK_CAP_EXACT=1 restores the exact interval for comparison.
+        cfg.minimumFrameInterval = getenv("SK_CAP_EXACT") ? CMTimeMake(1, fps) : CMTimeMake(9, fps * 10);
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        cfg.queueDepth = 4;
+        cfg.queueDepth = 8;
         cfg.showsCursor = YES;
         cfg.scalesToFit = YES;
         g_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:g_out];

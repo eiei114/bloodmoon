@@ -111,6 +111,7 @@ mod mac {
         let default = Params { width: w as u16, height: h as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps") };
         let sock = UdpSocket::bind(arg("--bind", "0.0.0.0:47810")).expect("bind");
         sock.set_nonblocking(true).unwrap();
+        let marked = mark_interactive(sock.as_raw_fd());
         if unsafe { sk_input_allowed() } == 0 {
             eprintln!("warning: no Accessibility permission, keyboard and mouse input will be ignored by macOS");
         }
@@ -127,7 +128,7 @@ mod mac {
         let mut dgram = [0u8; MAX_DGRAM];
         let mut frame_id = 0u32;
         let (mut st_frames, mut st_bytes, mut st_enc, mut st_at) = (0u64, 0u64, 0u64, mono_us());
-        eprintln!("sk-send ready");
+        eprintln!("sk-send ready{}", if marked { " (traffic marked as interactive video)" } else { "" });
         loop {
             let (peer, want) = { let s = shared.lock().unwrap(); (s.peer, s.want) };
             if running != want {

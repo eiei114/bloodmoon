@@ -8,9 +8,9 @@ fn main() { linux::run() }
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use sakusaku::glue_linux::{Decoder, Window};
     use sakusaku::*;
     use std::collections::VecDeque;
-    use std::ffi::CString;
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +20,7 @@ mod linux {
     struct Stats { frames: AtomicU64, lost: AtomicU64, age_us: AtomicU64, decode_us: AtomicU64 }
 
     /// Network thread: datagrams in, decoded pictures out (parked in the shim for the main thread).
-    fn receive(sock: UdpSocket, key: [u8; 32], sealer: Arc<Mutex<Sealer>>, stats: Arc<Stats>, stop: Arc<AtomicBool>) {
+    fn receive(sock: UdpSocket, key: [u8; 32], sealer: Arc<Mutex<Sealer>>, stats: Arc<Stats>, stop: Arc<AtomicBool>, mut decoder: Decoder) {
         let mut dgram = [0u8; MAX_DGRAM + 64];
         let mut plain = [0u8; MAX_DGRAM + 64];
         let mut out = [0u8; 64];
@@ -71,13 +71,15 @@ mod linux {
                 continue;
             }
             need_key = false;
-            let mut dec = 0u32;
-            let r = unsafe { sk_decode(frame.as_ptr(), cur_len, &mut dec) };
-            if r < 0 { need_key = true; continue; }
-            if r == 0 {
-                stats.frames.fetch_add(1, Ordering::Relaxed);
-                stats.decode_us.fetch_add(dec as u64, Ordering::Relaxed);
-                stats.age_us.fetch_add(now_us().saturating_sub(cur_capture), Ordering::Relaxed);
+            let t0 = mono_us();
+            match decoder.decode(&frame[..cur_len]) {
+                Err(()) => { need_key = true; continue; }
+                Ok(false) => {}
+                Ok(true) => {
+                    stats.frames.fetch_add(1, Ordering::Relaxed);
+                    stats.decode_us.fetch_add(mono_us() - t0, Ordering::Relaxed);
+                    stats.age_us.fetch_add(now_us().saturating_sub(cur_capture), Ordering::Relaxed);
+                }
             }
         }
     }
@@ -101,25 +103,25 @@ mod linux {
         let (ww, wh) = parse_size(&arg("--window", "1024x666"));
         let (sw, sh) = parse_size(&arg("--size", "1280x832"));
         let params = Params { width: sw as u16, height: sh as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps") };
-        let use_vaapi = (arg("--decoder", "vaapi") == "vaapi") as i32;
+        let use_vaapi = arg("--decoder", "vaapi") == "vaapi";
         let show_stats = flag("--stats");
         let sock = UdpSocket::bind("0.0.0.0:0").expect("bind");
         sock.connect(&host).unwrap_or_else(|e| { eprintln!("{host}: {e}"); finish(2) });
         sock.set_nonblocking(true).unwrap();
-        let title = CString::new(arg("--title", "sakusaku")).unwrap();
-        if unsafe { sk_win_open2(ww, wh, title.as_ptr(), flag("--fullscreen") as i32) } != 0 || unsafe { sk_dec_open(use_vaapi) } != 0 { finish(1); }
+        mark_interactive(sock.as_raw_fd());
+        let mut win = Window::open(ww, wh, &arg("--title", "sakusaku"), flag("--fullscreen")).unwrap_or_else(|e| { eprintln!("{e}"); finish(1) });
+        let decoder = Decoder::open(use_vaapi).unwrap_or_else(|e| { eprintln!("{e}"); finish(1) });
 
         let sealer = Arc::new(Mutex::new(Sealer::new(key, DIR_TO_SENDER)));
         let stats = Arc::new(Stats::default());
         let stop = Arc::new(AtomicBool::new(false));
         let net = {
             let (sock, sealer, stats, stop) = (sock.try_clone().unwrap(), sealer.clone(), stats.clone(), stop.clone());
-            std::thread::spawn(move || receive(sock, key, sealer, stats, stop))
+            std::thread::spawn(move || receive(sock, key, sealer, stats, stop, decoder))
         };
 
         let mut out = [0u8; 8 + INPUT_WINDOW * EVENT + HDR + TAG + 16];
         let mut plain = [0u8; 8 + INPUT_WINDOW * EVENT];
-        let mut taken = [0u8; 32 * EVENT];
         let mut recent: VecDeque<[u8; EVENT]> = VecDeque::with_capacity(INPUT_WINDOW);
         let (mut seq, mut repeats, mut last_input, mut last_hello) = (0u32, 0u32, 0u64, 0u64);
         let (mut shown, mut present_us, mut st_at) = (0u64, 0u64, mono_us());
@@ -133,15 +135,14 @@ mod linux {
         };
         loop {
             // Wake for window events and new pictures; otherwise at most every 8 ms for the resend timer.
-            let bits = unsafe { sk_win_wait(if repeats > 0 { 8 } else { 100 }) };
+            let bits = win.wait(if repeats > 0 { 8 } else { 100 });
             let now = mono_us();
             if bits & 4 != 0 {
-                loop {
-                    let n = unsafe { sk_input_take(taken.as_mut_ptr(), 32) } as usize;
-                    if n == 0 { break; }
-                    for i in 0..n {
+                // One datagram per 16 events, so none falls out of the repeat window unsent.
+                for batch in win.take_input().chunks(INPUT_WINDOW) {
+                    for e in batch {
                         if recent.len() == INPUT_WINDOW { recent.pop_front(); }
-                        recent.push_back(taken[i * EVENT..(i + 1) * EVENT].try_into().unwrap());
+                        recent.push_back(*e);
                         seq += 1;
                     }
                     send_input(&recent, seq, &mut plain, &mut out);
@@ -152,8 +153,7 @@ mod linux {
                 repeats -= 1; last_input = now;
             }
             if bits & 2 != 0 {
-                let mut p = 0u32;
-                if unsafe { sk_present(&mut p) } == 0 { shown += 1; present_us += p as u64; }
+                if let Some(p) = win.present() { shown += 1; present_us += p as u64; }
             }
             if bits & 1 != 0 {
                 send_input(&recent, seq, &mut plain, &mut out); // carries the release-all event
@@ -185,7 +185,7 @@ mod linux {
         }
         stop.store(true, Ordering::Relaxed);
         let _ = net.join();
-        unsafe { sk_close() };
+        win.close();
         finish(0)
     }
 }
