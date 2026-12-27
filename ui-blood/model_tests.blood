@@ -1,6 +1,6 @@
 namespace skui
 
-// The same six cases as ui-gpui/model (cargo test -p skui-model), so both ports are held to one spec.
+// The same six cases the Rust + gpui version had (it is gone from the tree; see the history).
 
 priv fn two_hosts() -> State {
     let s = State { hosts: Vec.new<Host>() }

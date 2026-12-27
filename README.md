@@ -11,14 +11,14 @@ Mac の画面を Linux（Omarchy）へ映して操作する、自作の送受信
 | 場所 | 中身 |
 |---|---|
 | `shim/` | C。暗号、時計、ホストの死活確認、プロセスの引き継ぎ（`shim/mac/` と `shim/linux/` は書き直す前の連携部で、最初の言語比較と計測ツールだけが使う） |
-| `send-blood/` | Blood。送信側 `sk-send`（Mac 側の常駐。画面と音の取得・エンコード・入力の注入）。既定 |
-| `view-blood/` | Blood。配信ウィンドウ `sk-view`（Linux 側。ウィンドウ・入力・デコード・描画・音の出力）。既定 |
-| `core/` | Rust。同じ `sk-send`（`src/glue_mac.rs`）と `sk-view`（`src/glue_linux.rs`）、それに `sk-probe`（窓を出さない確認用） |
-| `ui-blood/` | Blood + pkg/ui のランチャー `sakusaku`（PC 一覧 → アプリ一覧 → 配信、設定）。`model.blood` がルール、`app.blood` が描画と実行。既定 |
-| `ui-gpui/` | 同じランチャーの Rust + gpui 版。`model/` がルール、`app/` が描画と実行 |
+| `send-blood/` | Blood。送信側 `sk-send`（Mac 側の常駐。画面と音の取得・エンコード・入力の注入） |
+| `view-blood/` | Blood。配信ウィンドウ `sk-view`（Linux 側。ウィンドウ・入力・デコード・描画・音の出力） |
+| `ui-blood/` | Blood + pkg/ui のランチャー `sakusaku`（PC 一覧 → アプリ一覧 → 配信、設定）。`model.blood` がルール、`app.blood` が描画と実行 |
 | `bench/` | 遅延と CPU・メモリの計測 |
 | `rust-v1/` `blood/` `rust-v2/` | 最初の言語比較の記録（映像のみ）。今の shim とは別物として残してある |
 | `PROTOCOL.md` | 通信の形式 |
+
+送信側・配信ウィンドウ・ランチャーには Rust 版（`core/` と `ui-gpui/`）もあったが、Blood 版と同じ動き・同じ測定値になったので 2026-12-28 に削除した。下の計測の節には当時の記録として Rust 版が出てくる。コードは Git の履歴（コミット `bb21460` まで）にあり、`git checkout bb21460 -- core ui-gpui` で取り出せる。
 
 ランチャーは配信を始めるとき、自分のプロセスを `sk-view` に置き換える。配信が終わると `sk-view` がランチャーに戻る。配信中にランチャーのメモリは残らない。
 
@@ -41,13 +41,9 @@ Linux（SDL3、FFmpeg、libopus が要る）:
     tools/build-ui-blood.sh
     ./ui-blood/bin/sakusaku
 
-Rust 版は両方とも `(cd core && cargo build --release)`。切り替え方は「Blood 版で揃える」の節。
-
 配信ウィンドウのキー操作: `Ctrl+Alt+Shift+Q` 終了、`+X` 全画面の切り替え、`+G` キーボードの占有（Super などを Mac に送る）の切り替え。Super は Command、Alt は Option として届く。
 
 ランチャーの設定と PC の一覧は `~/.config/sakusaku/client.conf`。`sakusaku --launch 0` で一覧を出さずに 1 台目へ繋ぐ。
-
-gpui 版は `(cd ui-gpui && cargo build --release -p sakusaku-gpui)`（Rust 1.101 以降）。
 
 ### Blood のランチャーをビルドする準備
 
@@ -84,12 +80,12 @@ Mac で鳴っている音（システム全体）を配信ウィンドウで鳴�
 
 - 送信側は Core Audio のタップ（macOS 14.2 以降）で音を 10 ms ずつ取り、Opus（128 kbps、10 ms フレーム、先読み 2.5 ms の低遅延モード）にして 1 フレーム 1 データグラムで送る。無音の間は 1 個も送らない。
 - タップに追加の許可は要らなかった。画面収録の許可があれば音が取れる（macOS 26.7 で確認）。
-- タップが使えないとき（古い macOS、タップが 48 kHz でないとき、`SK_NO_TAP=1`）は ScreenCaptureKit の音声に切り替わる。Opus が無いビルド、または `sk-view --pcm` では 16 bit のまま送る。
+- タップが使えないとき（古い macOS、タップが 48 kHz でないとき）は音声なしになり、送信側のログに理由が出る。`sk-view --pcm` では 16 bit のまま送る。
 - Opus は Mac では静的リンク（Homebrew の `libopus.a`）、Linux ではシステムの libopus を使う。
 - Mac 本体でも鳴り続ける。ランチャーの Settings > Host speakers を Muted にする（`sk-view --mute-host`）と、配信している間だけ Mac 本体は無音になり、音は配信側だけで鳴る。タップの「読まれている間は本体に流さない」動作を使うので、配信が終わるか送信側が止まれば本体の音は戻る。タップが使えず ScreenCaptureKit に切り替わったときは無音にできない（送信側のログに出る）。無音の指定が通ったことはタップに問い合わせて確認し、その間も配信側に同じ大きさで届くこと（1000 Hz が 1561、指定なしで 1581）を確認した。Mac 本体が実際に無音になることは測る手段が無く、人の耳で確かめる。
 - 取れる音は Mac の音量に左右されない（音量 31 % のとき、振幅 1560 で鳴らした音が 1559 で届いた）。消音そのものは ScreenCaptureKit の経路でだけ確認した。
 
-3 つの経路を同じ日に測った（Omarchy、Wi-Fi の同一 LAN。Mac の出力は Bluetooth のヘッドホン）。この節の計測と、ScreenCaptureKit への切り替えは Rust 版のもの。
+3 つの経路を同じ日に測った（Omarchy、Wi-Fi の同一 LAN。Mac の出力は Bluetooth のヘッドホン）。この節の計測は、削除した Rust 版で行った（ScreenCaptureKit の音声経路は Rust 版にだけあった）。
 
 | | ScreenCaptureKit、無圧縮（最初の版） | タップ、無圧縮 | タップ + Opus（既定） |
 |---|---|---|---|
@@ -110,7 +106,7 @@ Mac で鳴っている音（システム全体）を配信ウィンドウで鳴�
 
 ## Blood 版で揃える（2026-12-28）
 
-既定を 3 つとも Blood 版にした: ランチャー（`ui-blood/`）、配信ウィンドウ（`view-blood/`）、送信側（`send-blood/`、常駐として入る）。Rust 版（`core/` と `ui-gpui/`）は同じことができる別の組として残してある。
+既定を 3 つとも Blood 版にした: ランチャー（`ui-blood/`）、配信ウィンドウ（`view-blood/`）、送信側（`send-blood/`、常駐として入る）。Rust 版（`core/` と `ui-gpui/`）は、この比較のあと同じ日に削除した。
 
 Blood 版に足したもの:
 
@@ -140,12 +136,11 @@ Blood 版に足したもの:
 - Blood 版の送信側に、前からあった解放後の使用があった。ScreenCaptureKit に渡す完了ブロックの記述子を、ブロックが呼ばれた直後に解放していたが、ScreenCaptureKit が持つブロックの写しはその記述子を指したまま後で手放される。2 回目の接続で一度落ちて見つかった。記述子を一度だけ作って解放しないようにして直した（Rust 版は最初から静的な値だった）。
 - `opus_encoder_ctl` は値を可変長引数で受け取る。arm64 の macOS では可変長引数はスタックに積まれるので、Blood からは使わない引数 6 個でレジスタを埋めて値をスタックに載せている。設定が効いたことは読み返して確かめている。
 
-Blood 版に無いもの:
+Rust 版にあって Blood 版に無いもの（Rust 版の削除で無くなった）:
 
 - 送信側: タップが使えないときの ScreenCaptureKit の音声（Blood 版は音声なしになり、ログに理由が出る）、`--tap-test`、`SK_QOS`。
 - 配信ウィンドウ: 計測用の機能（`--stats` の `screen:` 行、`SK_AUDIO_DUMP`、`SK_TEST_PHASE`）。
-
-Rust 版に戻すとき: 送信側は `SK_SENDER=rust tools/install-mac-service.sh`、配信ウィンドウは `SAKUSAKU_VIEW=$HOME/Projects/sakusaku-stream/core/sk-view` を付けてランチャーを起動する（gpui 版のランチャーは Rust 版の配信ウィンドウを起動する）。
+- 窓を出さずに死活確認と入力の送信をする `sk-probe`。
 
 ## 全画面と、画面に出るまでの時間（2026-12-27）
 
@@ -191,7 +186,7 @@ Mac 側（画面取得、エンコード、入力の注入、通信）を C / Ob
 - Mac 側の時間のほとんどはエンコードの 5.5〜6.5 ms で、ハードウェアエンコーダの時間。解像度で決まる（320x208 で 3.4 ms、640x416 で 4.1 ms、1280x832 で 6.5 ms、3024x1964 で 7.8 ms）。エンコーダの設定、呼び出すスレッド、プロセスの優先度、画素形式を変えても動かなかった。
 - 送信の 0.5 ms は、16 ms 眠っていた CPU が起きた直後にパケットを送るコスト（1 個目が約 0.35 ms）。別スレッドに渡す形にしても同じだった。
 - 実行ファイルは Rust 456 KB、Blood 260 KB。ビルドは Blood 1.3 秒。行数は Rust 819、Blood 936。
-- 既定は Rust 版（`core/sk-send`）。Blood 版は `tools/build-send-blood.sh` でビルドし、`send-blood/bin/sk-send` を代わりに起動する（Apple シリコン専用）。
+- この時点の既定は Rust 版（`core/sk-send`）だった。Blood 版は `tools/build-send-blood.sh` でビルドする（Apple シリコン専用）。
 - `shim/mac/` の C / Objective-C は 0 回目として残してあり、`make capdump` の計測ツールだけが使う。
 
 ## 配信ウィンドウの書き換えの往復（2026-12-27）
@@ -217,7 +212,7 @@ Linux 側の配信ウィンドウ（ウィンドウ、入力の取得、デコ�
 - 軽くなったのは 1 回目（映像の渡し方）で、言語の差ではない。1 回目の Rust 版でも `SK_NO_ZERO_COPY=1` でメモリ経由に戻すと 11.3%・61 MB・1.70 ms になり、C 版と並ぶ。
 - 2 回目で 0.15 ms 縮み、3 回目で Rust にも移った。Rust 版と Blood 版は、重さも速さも測定の揺れの内側で同じ。
 - 実行ファイルは Rust 553 KB、Blood 523 KB。1 行変えてビルドし直すのは Rust 3.2 秒、Blood 0.4 秒。行数は Rust 682、Blood 977（通信の枠組み 133 行を含む）。
-- ランチャーが既定で起動するのは Rust 版（`core/sk-view`）。ホスト名を引けるのが Rust 版だけのため。Blood 版は `SAKUSAKU_VIEW=…/view-blood/bin/sk-view` で切り替えられる（アドレスは数字のみ）。ビルドは `tools/build-view-blood.sh`。
+- この時点でランチャーが既定で起動していたのは Rust 版（`core/sk-view`）だった。ホスト名を引けるのが Rust 版だけだったため（Blood 版にも後で入れた）。Blood 版のビルドは `tools/build-view-blood.sh`。
 
 Mac 側（`shim/mac/`）は C / Objective-C のまま。直したのは 1 点で、画面取得の最小間隔をフレーム間隔ちょうどから 0.9 倍にした。ちょうどだと 60fps のうち 2〜3 枚が毎秒抑止されて 57.8fps になっていた（抑止されたフレームは画面の 1 更新ぶん遅れて届く）。
 
@@ -250,9 +245,9 @@ Omarchy で PC 一覧を開いて待機させた実測:
 | 1 行変えてテストが終わるまで（Mac） | 2.3 秒 | 0.9 秒 |
 | 行数（テスト除く） | 567 | 573 |
 
-軽いのは Blood 版なので、アプリメニューの「sakusaku」は Blood 版を指している。gpui 版は `ui-gpui/target/release/sakusaku` で、設定ファイルも動きも同じ。
+軽いのは Blood 版なので、アプリメニューの「sakusaku」は Blood 版を指している。gpui 版は設定ファイルも動きも同じだった。
 
-Settings の Sound（音声のオン・オフ）と Host speakers（配信中に Mac 本体を無音にする）は両方にある。テストは両方とも同じ 6 件: `cargo test -p skui-model`（`ui-gpui/`）と、Blood のチェックアウトで `blood test skui`。
+Settings には Sound（音声のオン・オフ）と Host speakers（配信中に Mac 本体を無音にする）がある。テストは 6 件で、Blood のチェックアウトで `blood test skui`（gpui 版にも同じ 6 件があった）。
 
 ## 分かっていること
 

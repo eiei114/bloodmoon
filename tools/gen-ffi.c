@@ -1,6 +1,6 @@
-// Prints the constants and struct offsets the Rust (and Blood) viewer glue needs from the SDL3 and
-// FFmpeg headers installed on this machine. core/build.rs compiles and runs it, so the glue never
-// carries numbers copied from a header by hand.
+// Prints the constants and struct offsets the viewer glue needs from the SDL3 and FFmpeg headers
+// installed on this machine. tools/build-view-blood.sh compiles and runs it (--blood), so the glue
+// never carries numbers copied from a header by hand.
 #include <SDL3/SDL.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>

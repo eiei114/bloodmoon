@@ -20,15 +20,8 @@ LABEL=dev.sakusaku.send
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 if [ "$1" = remove ]; then rm -f "$PLIST"; echo "removed the service; $APP is left in place"; exit 0; fi
 
-# Which sender goes into the app: the Blood one (send-blood/, the default) or the Rust one
-# (core/, with SK_SENDER=rust). They do the same and measure the same.
-if [ "${SK_SENDER:-blood}" = rust ]; then
-    (cd "$ROOT" && make >/dev/null && cd core && cargo build --release --bin sk-send 2>&1 | grep -E '^(error|warning)' || true)
-    BIN="$ROOT/core/target/release/sk-send"
-else
-    "$ROOT/tools/build-send-blood.sh" >/dev/null
-    BIN="$ROOT/send-blood/bin/sk-send"
-fi
+"$ROOT/tools/build-send-blood.sh" >/dev/null
+BIN="$ROOT/send-blood/bin/sk-send"
 mkdir -p "$APP/Contents/MacOS" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs/sakusaku"
 cp "$BIN" "$APP/Contents/MacOS/sakusaku-send"
 cat > "$APP/Contents/Info.plist" <<EOF
@@ -73,4 +66,4 @@ EOF
 # Have macOS show its two permission dialogs and list the app (does nothing once it has been asked).
 open -n "$APP" --args --ask
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "installed: $APP, $PLIST (the ${SK_SENDER:-blood} sender)"
+echo "installed: $APP, $PLIST"
