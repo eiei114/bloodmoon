@@ -125,7 +125,7 @@ pub fn parse_size(s: &str) -> (i32, i32) {
 
 /// What the viewer asks the sender to stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Params { pub width: u16, pub height: u16, pub fps: u16, pub kbps: u32, pub audio: bool, pub opus: bool }
+pub struct Params { pub width: u16, pub height: u16, pub fps: u16, pub kbps: u32, pub audio: bool, pub opus: bool, pub mute: bool }
 
 #[repr(C)]
 struct PollFd { fd: c_int, events: i16, revents: i16 }

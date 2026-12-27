@@ -14,6 +14,7 @@ pub const RATE_LABELS: [&str; 4] = ["5 Mbps", "10 Mbps", "20 Mbps", "40 Mbps"];
 pub const MODES: [&str; 2] = ["Windowed", "Fullscreen"];
 pub const DECODERS: [&str; 2] = ["Hardware", "Software"];
 pub const SOUNDS: [&str; 2] = ["On", "Off"];
+pub const SPEAKERS: [&str; 2] = ["On", "Muted"];
 pub const MAX_HOSTS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +50,8 @@ pub struct State {
     pub mode_ix: usize,
     pub decoder_ix: usize,
     pub sound_ix: usize,
+    /// The host's own speakers while streaming.
+    pub speakers_ix: usize,
     /// Counts the asks sent so far; answers are filed under the round they belong to.
     pub round: u64,
     /// True between an ask and the moment its answers are read.
@@ -60,7 +63,7 @@ impl Default for State {
     fn default() -> State {
         State {
             hosts: Vec::new(), page: Page::Computers, sel: 0, adding: false, add_text: String::new(), deleting: false,
-            size_ix: 0, fps_ix: 1, rate_ix: 1, mode_ix: 0, decoder_ix: 0, sound_ix: 0, round: 0, waiting: false, note: String::new(),
+            size_ix: 0, fps_ix: 1, rate_ix: 1, mode_ix: 0, decoder_ix: 0, sound_ix: 0, speakers_ix: 0, round: 0, waiting: false, note: String::new(),
         }
     }
 }
@@ -91,6 +94,7 @@ pub enum Msg {
     SetMode(usize),
     SetDecoder(usize),
     SetSound(usize),
+    SetSpeakers(usize),
 }
 
 /// What the window code must do after a message.
@@ -187,6 +191,7 @@ pub fn update(s: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::SetMode(i) => set(&mut s.mode_ix, i, MODES.len(), &mut out),
         Msg::SetDecoder(i) => set(&mut s.decoder_ix, i, DECODERS.len(), &mut out),
         Msg::SetSound(i) => set(&mut s.sound_ix, i, SOUNDS.len(), &mut out),
+        Msg::SetSpeakers(i) => set(&mut s.speakers_ix, i, SPEAKERS.len(), &mut out),
     }
     out
 }
@@ -212,6 +217,7 @@ pub fn parse_conf(text: &str, s: &mut State) {
             "mode" => s.mode_ix = index_or(v, MODES.len(), 0),
             "decoder" => s.decoder_ix = index_or(v, DECODERS.len(), 0),
             "sound" => s.sound_ix = index_or(v, SOUNDS.len(), 0),
+            "speakers" => s.speakers_ix = index_or(v, SPEAKERS.len(), 0),
             _ => {}
         }
     }
@@ -220,7 +226,7 @@ pub fn parse_conf(text: &str, s: &mut State) {
 pub fn render_conf(s: &State) -> String {
     let mut out = String::new();
     for h in &s.hosts { out.push_str(&format!("host={}|{}\n", h.name, h.addr)); }
-    out.push_str(&format!("size={}\nfps={}\nrate={}\nmode={}\ndecoder={}\nsound={}\n", s.size_ix, s.fps_ix, s.rate_ix, s.mode_ix, s.decoder_ix, s.sound_ix));
+    out.push_str(&format!("size={}\nfps={}\nrate={}\nmode={}\ndecoder={}\nsound={}\nspeakers={}\n", s.size_ix, s.fps_ix, s.rate_ix, s.mode_ix, s.decoder_ix, s.sound_ix, s.speakers_ix));
     out
 }
 
@@ -233,6 +239,8 @@ pub fn launch_args(s: &State, self_path: &str) -> Vec<String> {
         "--decoder", if s.decoder_ix == 0 { "vaapi" } else { "software" }].iter().map(|x| x.to_string()).collect();
     if s.mode_ix == 1 { a.push("--fullscreen".to_string()); }
     if s.sound_ix == 1 { a.push("--no-audio".to_string()); }
+    // Muting the host only makes sense while its sound comes here.
+    if s.sound_ix == 0 && s.speakers_ix == 1 { a.push("--mute-host".to_string()); }
     a.extend(["--return".to_string(), self_path.to_string(), "--return-arg".to_string(), s.sel.to_string()]);
     a
 }
@@ -348,6 +356,11 @@ mod tests {
         assert!(!joined.contains("--no-audio"));
         s.sound_ix = 1;
         assert!(launch_args(&s, "/bin/launcher").join(" ").contains("--fullscreen --no-audio --return"));
+        // The host is muted only while its sound comes here.
+        s.speakers_ix = 1;
+        assert!(!launch_args(&s, "/bin/launcher").join(" ").contains("--mute-host"));
+        s.sound_ix = 0;
+        assert!(launch_args(&s, "/bin/launcher").join(" ").contains("--fullscreen --mute-host --return"));
         let mut t = two_hosts();
         assert_eq!(apply_args(&mut t, &["x".into(), "--back".into(), "1".into()]), None);
         assert_eq!((t.page, t.sel), (Page::Apps, 1));

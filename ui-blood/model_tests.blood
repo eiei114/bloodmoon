@@ -100,6 +100,11 @@ test "viewer arguments" {
     assert !joined.contains("--no-audio")
     s.sound_ix = 1
     assert std.text.join(launch_args(s, "/bin/launcher"), " ").contains("--fullscreen --no-audio --return")
+    // The host is muted only while its sound comes here.
+    s.speakers_ix = 1
+    assert !std.text.join(launch_args(s, "/bin/launcher"), " ").contains("--mute-host")
+    s.sound_ix = 0
+    assert std.text.join(launch_args(s, "/bin/launcher"), " ").contains("--fullscreen --mute-host --return")
     let t = two_hosts()
     let back: Vec<str> = Vec.new<str>()
     back.push("x")

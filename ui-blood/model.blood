@@ -17,6 +17,7 @@ pub const RATE_LABELS: [str; 4] = ["5 Mbps", "10 Mbps", "20 Mbps", "40 Mbps"]
 pub const MODES: [str; 2] = ["Windowed", "Fullscreen"]
 pub const DECODERS: [str; 2] = ["Hardware", "Software"]
 pub const SOUNDS: [str; 2] = ["On", "Off"]
+pub const SPEAKERS: [str; 2] = ["On", "Muted"]
 pub const MAX_HOSTS: u64 = 32
 
 pub struct Host {
@@ -60,6 +61,8 @@ pub struct State {
     mode_ix: u64 = 0
     decoder_ix: u64 = 0
     sound_ix: u64 = 0
+    /// The host's own speakers while streaming.
+    speakers_ix: u64 = 0
     /// Counts the asks sent so far; answers are filed under the round they belong to.
     round: u64 = 0
     /// True between an ask and the moment its answers are read.
@@ -88,6 +91,7 @@ pub enum Msg {
     SetMode(u64)
     SetDecoder(u64)
     SetSound(u64)
+    SetSpeakers(u64)
 }
 
 pub fn State.status(s: State, i: u64) -> Status {
@@ -176,6 +180,7 @@ pub fn update(mut s: State, move msg: Msg) -> Vec<Effect> {
         .SetMode(i) => { s.mode_ix = choose(s.mode_ix, i, 2, mut out) }
         .SetDecoder(i) => { s.decoder_ix = choose(s.decoder_ix, i, 2, mut out) }
         .SetSound(i) => { s.sound_ix = choose(s.sound_ix, i, 2, mut out) }
+        .SetSpeakers(i) => { s.speakers_ix = choose(s.speakers_ix, i, 2, mut out) }
     }
     out
 }
@@ -222,13 +227,14 @@ pub fn parse_conf(text: str, mut s: State) {
         else if k == "mode" { s.mode_ix = index_or(v, 2, 0) }
         else if k == "decoder" { s.decoder_ix = index_or(v, 2, 0) }
         else if k == "sound" { s.sound_ix = index_or(v, 2, 0) }
+        else if k == "speakers" { s.speakers_ix = index_or(v, 2, 0) }
     }
 }
 
 pub fn render_conf(s: State) -> str {
     let out = ""
     for h in s.hosts { out.push("host=${h.name}|${h.addr}\n") }
-    out.push("size=${s.size_ix}\nfps=${s.fps_ix}\nrate=${s.rate_ix}\nmode=${s.mode_ix}\ndecoder=${s.decoder_ix}\nsound=${s.sound_ix}\n")
+    out.push("size=${s.size_ix}\nfps=${s.fps_ix}\nrate=${s.rate_ix}\nmode=${s.mode_ix}\ndecoder=${s.decoder_ix}\nsound=${s.sound_ix}\nspeakers=${s.speakers_ix}\n")
     out
 }
 
@@ -255,6 +261,8 @@ pub fn launch_args(s: State, self_path: str) -> Vec<str> {
     a.push(if s.decoder_ix == 0 { "vaapi" } else { "software" })
     if s.mode_ix == 1 { a.push("--fullscreen") }
     if s.sound_ix == 1 { a.push("--no-audio") }
+    // Muting the host only makes sense while its sound comes here.
+    if s.sound_ix == 0 && s.speakers_ix == 1 { a.push("--mute-host") }
     a.push("--return")
     a.push(self_path.clone())
     a.push("--return-arg")

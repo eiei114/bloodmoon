@@ -198,6 +198,7 @@ priv fn settings(s: State, mut v: ui.View<Msg>) {
         setting(mut v, "mode", "Display mode", MODES, s.mode_ix, 260.0, |i| .SetMode(i))
         setting(mut v, "decoder", "Video decoder", DECODERS, s.decoder_ix, 260.0, |i| .SetDecoder(i))
         setting(mut v, "sound", "Sound", SOUNDS, s.sound_ix, 260.0, |i| .SetSound(i))
+        setting(mut v, "speakers", "Host speakers", SPEAKERS, s.speakers_ix, 260.0, |i| .SetSpeakers(i))
     }
 }
 

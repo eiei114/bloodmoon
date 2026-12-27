@@ -96,7 +96,7 @@ mod linux {
         if !host.contains(':') { host.push_str(":47810"); }
         let (ww, wh) = parse_size(&arg("--window", "1024x666"));
         let (sw, sh) = parse_size(&arg("--size", "1280x832"));
-        let params = Params { width: sw as u16, height: sh as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: !flag("--no-audio"), opus: false };
+        let params = Params { width: sw as u16, height: sh as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: !flag("--no-audio"), opus: false, mute: flag("--mute-host") };
         let show_stats = flag("--stats");
         let sock = UdpSocket::bind("0.0.0.0:0").expect("bind");
         sock.connect(&host).unwrap_or_else(|e| { eprintln!("{host}: {e}"); finish(2) });
@@ -246,7 +246,8 @@ mod linux {
                 hello[18..20].copy_from_slice(&params.height.to_le_bytes());
                 hello[20..22].copy_from_slice(&params.fps.to_le_bytes());
                 hello[22..26].copy_from_slice(&params.kbps.to_le_bytes());
-                hello[26] = audio.is_some() as u8 | (sound_decoder.is_some() as u8) << 1; // 1: send the sound too, 2: Opus is understood
+                // 1: send the sound too, 2: Opus is understood, 4: keep the Mac itself silent meanwhile
+                hello[26] = audio.is_some() as u8 | (sound_decoder.is_some() as u8) << 1 | ((params.mute && audio.is_some()) as u8) << 2;
                 let n = sealer.seal(T_HELLO, &hello, &mut out);
                 let _ = sock.send(&out[..n]);
                 last_hello = now;

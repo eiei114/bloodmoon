@@ -59,8 +59,9 @@ replayed datagram harmless. Input is accepted only from the session that is bein
 One more datagram type: 8 sound (sender to viewer).
 
 Hello may carry one more byte after `kbps`: flags. Bit 0 = send the sound too, bit 1 = the viewer
-decodes Opus. A sender that does not know the byte ignores it; a viewer that does not send it gets no
-sound.
+decodes Opus, bit 2 = keep the sender's own speakers silent while the sound is being sent (only
+together with bit 0). A sender that does not know the byte ignores it; a viewer that does not send
+it gets no sound.
 
 Sound: `seq u32 | frames u16 | channels u8 (2) | codec u8 | capture_us u64 | data`. `seq` counts sound
 datagrams from 1 per capture. `capture_us` is the sender's wall clock for the first frame. The sound

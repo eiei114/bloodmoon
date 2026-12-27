@@ -136,7 +136,7 @@ mod mac {
         let yes = |ok: bool| if ok { "allowed" } else { "not allowed" };
         if flag("--tap-test") {
             // Measurement aid: what the Core Audio tap delivers, 480 frames at a time unless told otherwise.
-            eprintln!("{}", glue::tap_test(4, arg("--tap-test", "480").parse().unwrap_or(480)));
+            eprintln!("{}", glue::tap_test(4, arg("--tap-test", "480").parse().unwrap_or(480), flag("--mute")));
             return;
         }
         if flag("--ask") {
@@ -166,7 +166,7 @@ mod mac {
         if service { let _ = std::fs::remove_file(&waiting); }
         let key = load_key(&arg("--key", &default_key_path())).unwrap_or_else(|e| { log!("{e}"); std::process::exit(2) });
         let (w, h) = parse_size(&arg("--size", "1280x832"));
-        let default = Params { width: w as u16, height: h as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: false, opus: false };
+        let default = Params { width: w as u16, height: h as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: false, opus: false, mute: false };
         let show_stats = flag("--stats");
         let bind = arg("--bind", "0.0.0.0:47810");
         let sock = match UdpSocket::bind(&bind) {
@@ -240,9 +240,11 @@ mod mac {
                                 height: u16::from_le_bytes(ctl[18..20].try_into().unwrap()),
                                 fps: u16::from_le_bytes(ctl[20..22].try_into().unwrap()),
                                 kbps: u32::from_le_bytes(ctl[22..26].try_into().unwrap()),
-                                // One more byte of flags: 1 = send the sound too, 2 = Opus is understood.
+                                // One more byte of flags: 1 = send the sound too, 2 = Opus is understood,
+                                // 4 = keep this Mac itself silent meanwhile.
                                 audio: o.len >= 27 && ctl[26] & 1 != 0,
                                 opus: o.len >= 27 && ctl[26] & 2 != 0,
+                                mute: o.len >= 27 && ctl[26] & 5 == 5,
                             }
                         } else { default };
                         if fresh || current != Some(from) {
@@ -300,9 +302,12 @@ mod mac {
                 if let Some(p) = want {
                     let sink = sender(sock.try_clone().expect("socket"), key, peer.clone(), sent.clone());
                     let audio = p.audio.then(|| audio_sender(sock.try_clone().expect("socket"), key, peer.clone(), sent.clone(), p.opus));
-                    match Capture::start(p.width as i32, p.height as i32, p.fps as i32, p.kbps as i32, sink, audio) {
+                    match Capture::start(p.width as i32, p.height as i32, p.fps as i32, p.kbps as i32, sink, audio, p.mute) {
                         Ok(c) => {
-                            if p.audio { log!("sound from the {}, {}", c.sound_source(), if p.opus && glue::OPUS { "as Opus" } else { "uncompressed" }); }
+                            if p.audio {
+                                log!("sound from the {}, {}{}", c.sound_source(), if p.opus && glue::OPUS { "as Opus" } else { "uncompressed" },
+                                    if c.speakers_muted() { ", this Mac itself muted meanwhile" } else if p.mute { ", this Mac itself could not be muted (that needs the tap)" } else { "" });
+                            }
                             capture = Some((c, p)); st_at = now; seen = [0, 0, 0, sent.frames.load(Ordering::Relaxed), sent.bytes.load(Ordering::Relaxed), sent.send_us.load(Ordering::Relaxed)];
                         }
                         Err(e) => { log!("{e}"); want = None; current = None; peer.store(0, Ordering::Relaxed); }

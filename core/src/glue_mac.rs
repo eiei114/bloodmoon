@@ -419,18 +419,19 @@ extern "C" fn keyframe_from_last(_ctx: *mut c_void) {
 
 impl Capture {
     /// Starts capturing the main display, scaled to width x height, and encoding it. `sink` gets every frame.
-    /// With `audio`, the system's sound is captured too (everything except this program's own).
-    pub fn start(width: i32, height: i32, fps: i32, kbps: i32, sink: Sink, audio: Option<AudioSink>) -> Result<Capture, String> {
+    /// With `audio`, the system's sound is captured too (everything except this program's own); with `mute`
+    /// as well, the Mac itself stays silent meanwhile (only where the sound comes from a tap).
+    pub fn start(width: i32, height: i32, fps: i32, kbps: i32, sink: Sink, audio: Option<AudioSink>, mute: bool) -> Result<Capture, String> {
         unsafe {
             if !STATE.load(Ordering::Acquire).is_null() { return Err("a capture is already running".into()); }
             let pool = objc_autoreleasePoolPush();
-            let result = Self::start_inner(width, height, fps, kbps, sink, audio);
+            let result = Self::start_inner(width, height, fps, kbps, sink, audio, mute);
             objc_autoreleasePoolPop(pool);
             result
         }
     }
 
-    unsafe fn start_inner(width: i32, height: i32, fps: i32, kbps: i32, sink: Sink, audio: Option<AudioSink>) -> Result<Capture, String> {
+    unsafe fn start_inner(width: i32, height: i32, fps: i32, kbps: i32, sink: Sink, audio: Option<AudioSink>, mute: bool) -> Result<Capture, String> {
         // The display to capture.
         let wait = Wait::new();
         let block = wait.block(block_object_error as *const c_void);
@@ -494,7 +495,7 @@ impl Capture {
         // The sound comes from a Core Audio tap where there is one (less delay), else from this stream.
         let with_audio = s.audio.lock().unwrap().is_some();
         if with_audio && !std::env::var("SK_NO_TAP").is_ok_and(|v| v == "1") {
-            match Tap::start(tap_io, state as *mut c_void, 480) {
+            match Tap::start(tap_io, state as *mut c_void, 480, mute) {
                 Ok(tap) => s.tap = Some(tap),
                 Err(why) => eprintln!("sk: {why}: taking the sound from ScreenCaptureKit"),
             }
@@ -552,6 +553,9 @@ impl Capture {
         let s = unsafe { &*self.state };
         (s.audio_blocks.swap(0, Ordering::Relaxed), s.audio_frames.swap(0, Ordering::Relaxed), s.audio_peak.swap(0, Ordering::Relaxed), s.audio_skipped.swap(0, Ordering::Relaxed))
     }
+
+    /// True while the Mac's own output is kept silent.
+    pub fn speakers_muted(&self) -> bool { unsafe { (*self.state).tap.as_ref().is_some_and(|tap| tap.muted) } }
 
     /// Where the sound comes from.
     pub fn sound_source(&self) -> &'static str {
@@ -630,11 +634,12 @@ unsafe fn ns_flag(on: bool) -> Id { msg!(Id, objc_getClass(c"NSNumber".as_ptr())
 unsafe fn put(dictionary: Id, key: &std::ffi::CStr, value: Id) { msg!((), dictionary, c"setObject:forKey:", Id: value, Id: ns(key)) }
 
 /// A running tap: the tap itself, the device it is read through, and the registered callback.
-struct Tap { tap: u32, device: u32, io: *mut c_void, frames: u32 }
+struct Tap { tap: u32, device: u32, io: *mut c_void, frames: u32, muted: bool }
 
 impl Tap {
     /// Taps everything the system plays, as stereo, and starts calling `io` with it, `frames` frames at a time.
-    unsafe fn start(io: IoProc, client: *mut c_void, frames: u32) -> Result<Tap, String> {
+    /// With `mute`, what the tap captures is not played on the Mac itself for as long as the tap is read.
+    unsafe fn start(io: IoProc, client: *mut c_void, frames: u32, mute: bool) -> Result<Tap, String> {
         // Looked up by name: they are missing before macOS 14.2.
         let create = dlsym(EVERYWHERE, c"AudioHardwareCreateProcessTap".as_ptr());
         let destroy = dlsym(EVERYWHERE, c"AudioHardwareDestroyProcessTap".as_ptr());
@@ -648,6 +653,9 @@ impl Tap {
             if description.is_null() { return Err("no tap description".to_string()); }
             msg!((), description, c"setName:", Id: ns(c"sakusaku"));
             msg!((), description, c"setPrivate:", bool: true);
+            // "Muted when tapped" (2): the sound stays away from the speakers only while somebody reads the tap,
+            // so it comes back by itself when the reading stops, whatever the reason.
+            if mute { msg!((), description, c"setMuteBehavior:", isize: 2); }
             let mut tap = 0u32;
             let status = create(description, &mut tap);
             let uuid = msg!(Id, msg!(Id, description, c"UUID"), c"UUIDString");
@@ -661,6 +669,14 @@ impl Tap {
                 destroy(tap);
                 return Err(format!("the tap delivers {} Hz, {} bits (status {status}), not 48000 Hz floats", format.sample_rate, format.bits));
             }
+            // What the system made of the wish to mute: asked back from the tap itself.
+            let mut made: Id = null_mut();
+            let mut size = std::mem::size_of::<Id>() as u32;
+            let muted = if AudioObjectGetPropertyData(tap, &global(b"tdsc"), 0, null(), &mut size, &mut made as *mut Id as *mut c_void) == 0 && !made.is_null() {
+                let behavior = msg!(isize, made, c"isMuted");
+                objc_release(made);
+                behavior != 0
+            } else { mute };
             // A device of this process alone that holds nothing but the tap: the tap is read through it.
             let entry = msg!(Id, objc_getClass(c"NSMutableDictionary".as_ptr()), c"dictionary");
             put(entry, c"uid", uuid);
@@ -688,7 +704,7 @@ impl Tap {
                 destroy(tap);
                 return Err(format!("the tap did not start ({status})"));
             }
-            Ok(Tap { tap, device, io: id, frames: got })
+            Ok(Tap { tap, device, io: id, frames: got, muted })
         })();
         objc_autoreleasePoolPop(pool);
         result
@@ -761,15 +777,15 @@ extern "C" fn tap_test_io(_device: u32, _now: *const AudioTimeStamp, input: *con
 }
 
 /// Taps the system's sound for `seconds` and says what arrived.
-pub fn tap_test(seconds: u64, frames: u32) -> String {
+pub fn tap_test(seconds: u64, frames: u32, mute: bool) -> String {
     unsafe {
-        let tap = match Tap::start(tap_test_io, null_mut(), frames) { Ok(tap) => tap, Err(why) => return why };
+        let tap = match Tap::start(tap_test_io, null_mut(), frames, mute) { Ok(tap) => tap, Err(why) => return why };
         std::thread::sleep(std::time::Duration::from_secs(seconds));
         tap.stop();
         let v: Vec<u64> = TAP_TEST.iter().map(|x| x.load(Ordering::Relaxed)).collect();
         let calls = v[0].max(1);
-        format!("tap: {} frames per callback (asked {frames}, device says {}), {:.1} callbacks/s, {} buffers of {} channels, first sample {:.2} ms old, loudest {} of 32767, {} of {} callbacks with sound",
-            v[1] / calls, tap.frames, v[0] as f64 / seconds as f64, v[4], v[5], v[3] as f64 / calls as f64 / 1000.0, v[2], v[6], v[0])
+        format!("tap: {}{} frames per callback (asked {frames}, device says {}), {:.1} callbacks/s, {} buffers of {} channels, first sample {:.2} ms old, loudest {} of 32767, {} of {} callbacks with sound",
+            if tap.muted { "the Mac itself muted, " } else { "" }, v[1] / calls, tap.frames, v[0] as f64 / seconds as f64, v[4], v[5], v[3] as f64 / calls as f64 / 1000.0, v[2], v[6], v[0])
     }
 }
 
