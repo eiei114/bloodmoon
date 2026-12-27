@@ -1,4 +1,8 @@
-# Wire protocol (v1)
+# Wire protocol
+
+What travels between `bloodmoon-send` (the Mac) and `bloodmoon-view` or the launcher (Linux). Version 1 is the base; versions 2 and 3 added datagram types and fields without changing what was there.
+
+## Version 1
 
 One UDP port. The viewer (Linux) speaks first, so no inbound firewall rule is needed on its side.
 Every datagram is `header(16) | ciphertext | tag(16)`, sealed with XChaCha20-Poly1305 under a
@@ -18,7 +22,7 @@ Video plaintext: `frame_id u32 | pkt_idx u16 | pkt_cnt u16 | flags u8 (bit 0 = k
 capture_us u64 | send_us u64 | payload`. Payload is a slice of one HEVC Annex B access unit; every
 packet but the last carries exactly 1100 bytes.
 
-Hello plaintext: `"SAKUSAKU" | now_us u64`. The viewer sends it every 500 ms. The sender streams
+Hello plaintext: `"BM_HELLO" | now_us u64`. The viewer sends it every 500 ms. The sender streams
 to the source address of the newest valid hello, refuses hellos whose clock is more than 5 s off or
 whose counter does not increase, and stops sending 3 s after the last one.
 
@@ -33,8 +37,8 @@ Hello may carry what the viewer wants, after the 16 bytes above: `width u16 | he
 kbps u32`. The sender captures nothing until a viewer says hello, starts capturing with those values,
 and stops when the viewer says bye or goes silent for 3 s.
 
-Ping (anyone holding the key, to the sender): `"SKPING__" | now_us u64 | nonce u64`.
-Pong (reply to the ping's address): `"SKPONG__" | nonce u64 | display width u16 | display height u16 |
+Ping (anyone holding the key, to the sender): `"BM_PING_" | now_us u64 | nonce u64`.
+Pong (reply to the ping's address): `"BM_PONG_" | nonce u64 | display width u16 | display height u16 |
 busy u8 (1 = a viewer is connected) | name length u8 | host name`. A ping never changes who the
 sender streams to.
 
