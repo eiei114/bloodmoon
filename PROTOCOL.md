@@ -53,3 +53,16 @@ Events are numbered from 1 per viewer session. Every input datagram repeats the 
 and the last datagram is sent three times 8 ms apart, so a lost datagram loses nothing. The sender
 applies an event only when its number is higher than the last one it applied, which also makes a
 replayed datagram harmless. Input is accepted only from the session that is being streamed to.
+
+## Version 3 additions
+
+One more datagram type: 8 sound (sender to viewer).
+
+Hello may carry one more byte after `kbps`: flags, bit 0 = send the sound too. A sender that does not
+know the flag ignores it; a viewer that does not send it gets no sound.
+
+Sound: `seq u32 | frames u16 | channels u8 (2) | 0 | capture_us u64 | samples`. The samples are 48 kHz,
+signed 16-bit little-endian, left and right alternating, at most 256 frames (5.3 ms) per datagram.
+`seq` counts sound datagrams from 1 per capture. `capture_us` is the sender's wall clock for the first
+frame. Silence is not sent: after a pause, `seq` goes on but `capture_us` jumps, which is how the viewer
+tells a pause from a datagram that came late. Lost sound is not repeated.

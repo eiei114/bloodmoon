@@ -23,6 +23,10 @@ struct CMTime { value: i64, timescale: i32, flags: u32, epoch: i64 }
 const fn cmtime(value: i64, timescale: i32) -> CMTime { CMTime { value, timescale, flags: 1, epoch: 0 } }
 const CMTIME_INVALID: CMTime = CMTime { value: 0, timescale: 0, flags: 0, epoch: 0 };
 
+/// AudioStreamBasicDescription.
+#[repr(C)]
+struct AudioFormat { sample_rate: f64, format_id: u32, flags: u32, bytes_per_packet: u32, frames_per_packet: u32, bytes_per_frame: u32, channels: u32, bits: u32, reserved: u32 }
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CGPoint { x: f64, y: f64 }
@@ -86,6 +90,8 @@ extern "C" {
     fn CMClockGetHostTimeClock() -> CFRef;
     fn CMClockGetTime(clock: CFRef) -> CMTime;
     fn CMTimeGetSeconds(time: CMTime) -> f64;
+    fn CMSampleBufferGetNumSamples(sample: CFRef) -> isize;
+    fn CMAudioFormatDescriptionGetStreamBasicDescription(desc: CFRef) -> *const AudioFormat;
     // VideoToolbox
     static kVTCompressionPropertyKey_RealTime: CFRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFRef;
@@ -106,6 +112,10 @@ extern "C" {
     static SCStreamFrameInfoStatus: CFRef;
     // CoreGraphics / ApplicationServices
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFRef) -> bool;
+    static kAXTrustedCheckOptionPrompt: CFRef;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGDisplayPixelsWide(display: u32) -> usize;
@@ -185,12 +195,17 @@ pub struct Encoded<'a> {
 }
 
 type Sink = Box<dyn FnMut(&Encoded) + Send>;
+/// Gets the system's sound as 48 kHz stereo, 16-bit, left and right alternating, and when its first sample was played.
+pub type AudioSink = Box<dyn FnMut(&[i16], u64) + Send>;
 
 struct State {
     session: *mut c_void,
     stream: Id,
     output: Id,
     queue: *mut c_void,
+    audio_queue: *mut c_void,
+    /// The sink, the 16-bit samples handed to it, and the floats as they came.
+    audio: Mutex<Option<(AudioSink, Vec<i16>, Vec<f32>)>>,
     timeline: i32,
     want_idr: AtomicBool,
     stopped: AtomicBool,
@@ -201,6 +216,11 @@ struct State {
     frames: AtomicU64,
     deliver_us: AtomicU64,
     encode_us: AtomicU64,
+    /// Sound: blocks delivered, frames in them, the loudest sample (0..32767), blocks skipped for their format.
+    audio_blocks: AtomicU64,
+    audio_frames: AtomicU64,
+    audio_peak: AtomicU64,
+    audio_skipped: AtomicU64,
 }
 
 static STATE: AtomicPtr<State> = AtomicPtr::new(null_mut());
@@ -228,9 +248,11 @@ unsafe fn encode(s: &State, picture: CFRef, capture_us: u64, force_key: bool) {
 extern "C" fn did_output(_this: Id, _cmd: Sel, _stream: Id, sample: CFRef, kind: isize) {
     unsafe {
         let s = STATE.load(Ordering::Acquire);
-        if s.is_null() || kind != 0 { return; }
+        if s.is_null() { return; }
         let s = &*s;
         if s.stopped.load(Ordering::Relaxed) { return; }
+        if kind == 1 { return audio_output(s, sample); }
+        if kind != 0 { return; }
         let info = CMSampleBufferGetSampleAttachmentsArray(sample, false);
         if info.is_null() || CFArrayGetCount(info) == 0 { return; }
         let status = CFDictionaryGetValue(CFArrayGetValueAtIndex(info, 0), SCStreamFrameInfoStatus);
@@ -245,6 +267,49 @@ extern "C" fn did_output(_this: Id, _cmd: Sel, _stream: Id, sample: CFRef, kind:
         if !old.is_null() { CFRelease(old); }
         encode(s, picture, capture_us, s.want_idr.swap(false, Ordering::Relaxed));
     }
+}
+
+/// 32-bit float sample to 16-bit.
+fn to_i16(x: f32) -> i16 { (x.clamp(-1.0, 1.0) * 32767.0) as i16 }
+
+/// SCStreamOutput, audio: a block of the system's sound. Arrives on the audio queue.
+unsafe fn audio_output(s: &State, sample: CFRef) {
+    let mut guard = s.audio.lock().unwrap();
+    let Some((sink, pcm, raw)) = guard.as_mut() else { return };
+    let frames = CMSampleBufferGetNumSamples(sample);
+    let format = CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
+    let block = CMSampleBufferGetDataBuffer(sample);
+    if frames <= 0 || format.is_null() || block.is_null() { return; }
+    let (frames, format) = (frames as usize, &*format);
+    let channels = format.channels.max(1) as usize;
+    // Linear PCM in 32-bit floats is what ScreenCaptureKit delivers; anything else is skipped.
+    let total = CMBlockBufferGetDataLength(block);
+    if format.format_id != 0x6C70636D || format.flags & 1 == 0 || format.bits != 32 || total < frames * channels * 4 {
+        s.audio_skipped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    raw.clear();
+    raw.resize(frames * channels, 0.0);
+    if CMBlockBufferCopyDataBytes(block, 0, frames * channels * 4, raw.as_mut_ptr() as *mut u8) != 0 { return; }
+    // Either one channel after the other (flag 32, the usual case) or the channels side by side.
+    // Mono is copied to both sides; more than two channels keep the first two.
+    let planar = format.flags & 32 != 0;
+    pcm.clear();
+    pcm.resize(frames * 2, 0);
+    for f in 0..frames {
+        let at = |channel: usize| if planar { raw[channel * frames + f] } else { raw[f * channels + channel] };
+        pcm[f * 2] = to_i16(at(0));
+        pcm[f * 2 + 1] = to_i16(at(if channels > 1 { 1 } else { 0 }));
+    }
+    let peak = pcm.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+    s.audio_blocks.fetch_add(1, Ordering::Relaxed);
+    s.audio_frames.fetch_add(frames as u64, Ordering::Relaxed);
+    s.audio_peak.fetch_max(peak as u64, Ordering::Relaxed);
+    // Silence is not sent: while nothing plays, the sound costs no datagrams at all.
+    if peak == 0 { return; }
+    let age = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
+    let now = sk_now_us();
+    sink(pcm, if age > 0.0 && age < 1.0 { now - (age * 1e6) as u64 } else { now });
 }
 
 /// SCStreamDelegate: the system ended the capture.
@@ -337,17 +402,18 @@ extern "C" fn keyframe_from_last(_ctx: *mut c_void) {
 
 impl Capture {
     /// Starts capturing the main display, scaled to width x height, and encoding it. `sink` gets every frame.
-    pub fn start(width: i32, height: i32, fps: i32, kbps: i32, sink: Sink) -> Result<Capture, String> {
+    /// With `audio`, the system's sound is captured too (everything except this program's own).
+    pub fn start(width: i32, height: i32, fps: i32, kbps: i32, sink: Sink, audio: Option<AudioSink>) -> Result<Capture, String> {
         unsafe {
             if !STATE.load(Ordering::Acquire).is_null() { return Err("a capture is already running".into()); }
             let pool = objc_autoreleasePoolPush();
-            let result = Self::start_inner(width, height, fps, kbps, sink);
+            let result = Self::start_inner(width, height, fps, kbps, sink, audio);
             objc_autoreleasePoolPop(pool);
             result
         }
     }
 
-    unsafe fn start_inner(width: i32, height: i32, fps: i32, kbps: i32, sink: Sink) -> Result<Capture, String> {
+    unsafe fn start_inner(width: i32, height: i32, fps: i32, kbps: i32, sink: Sink, audio: Option<AudioSink>) -> Result<Capture, String> {
         // The display to capture.
         let wait = Wait::new();
         let block = wait.block(block_object_error as *const c_void);
@@ -361,11 +427,13 @@ impl Capture {
         // itself to that timeline (steady-state encode time was 8.0 ms at 2x, 6.8 ms at 4x, 6.0 ms at 8x).
         let timeline = std::env::var("SK_VT_TL").ok().and_then(|v| v.parse().ok()).unwrap_or(fps * 8);
         let state = Box::into_raw(Box::new(State {
-            session: null_mut(), stream: null_mut(), output: null_mut(), queue: null_mut(), timeline,
+            session: null_mut(), stream: null_mut(), output: null_mut(), queue: null_mut(), audio_queue: null_mut(),
+            audio: Mutex::new(audio.map(|sink| (sink, Vec::with_capacity(4096), Vec::with_capacity(4096)))), timeline,
             want_idr: AtomicBool::new(false), stopped: AtomicBool::new(false),
             last_picture: Cell::new(null()), last_pts: Cell::new(0),
             sink: Mutex::new((sink, Vec::with_capacity(1 << 20))),
             frames: AtomicU64::new(0), deliver_us: AtomicU64::new(0), encode_us: AtomicU64::new(0),
+            audio_blocks: AtomicU64::new(0), audio_frames: AtomicU64::new(0), audio_peak: AtomicU64::new(0), audio_skipped: AtomicU64::new(0),
         }));
         let s = &mut *state;
         let fail = |state: *mut State, content: Id, why: String| -> Result<Capture, String> {
@@ -374,6 +442,7 @@ impl Capture {
             if !s.stream.is_null() { objc_release(s.stream); }
             if !s.output.is_null() { objc_release(s.output); }
             if !s.queue.is_null() { dispatch_release(s.queue); }
+            if !s.audio_queue.is_null() { dispatch_release(s.audio_queue); }
             objc_release(content);
             Err(why)
         };
@@ -404,12 +473,25 @@ impl Capture {
         msg!((), config, c"setQueueDepth:", isize: 8);
         msg!((), config, c"setShowsCursor:", bool: true);
         msg!((), config, c"setScalesToFit:", bool: true);
+        let with_audio = s.audio.lock().unwrap().is_some();
+        if with_audio {
+            msg!((), config, c"setCapturesAudio:", bool: true);
+            msg!((), config, c"setSampleRate:", isize: 48000);
+            msg!((), config, c"setChannelCount:", isize: 2);
+            msg!((), config, c"setExcludesCurrentProcessAudio:", bool: true);
+        }
         s.stream = msg!(Id, msg!(Id, objc_getClass(c"SCStream".as_ptr()), c"alloc"), c"initWithFilter:configuration:delegate:", Id: filter, Id: config, Id: s.output);
         objc_release(filter);
         objc_release(config);
         let mut error: Id = null_mut();
         if s.stream.is_null() || !msg!(bool, s.stream, c"addStreamOutput:type:sampleHandlerQueue:error:", Id: s.output, isize: 0, *mut c_void: s.queue, *mut Id: &mut error) {
             return fail(state, content, "the capture stream refused its output".into());
+        }
+        if with_audio {
+            s.audio_queue = dispatch_queue_create(c"sk.audio".as_ptr(), dispatch_queue_attr_make_with_qos_class(null(), 0x21, 0));
+            if !msg!(bool, s.stream, c"addStreamOutput:type:sampleHandlerQueue:error:", Id: s.output, isize: 1, *mut c_void: s.audio_queue, *mut Id: &mut error) {
+                eprintln!("sk: the capture stream refused the audio output, continuing without sound");
+            }
         }
         STATE.store(state, Ordering::Release);
         let started = Wait::new();
@@ -439,6 +521,12 @@ impl Capture {
         (s.frames.load(Ordering::Relaxed), s.deliver_us.load(Ordering::Relaxed), s.encode_us.load(Ordering::Relaxed))
     }
 
+    /// Sound since the last call: blocks, frames, the loudest sample (0..32767), blocks skipped for their format.
+    pub fn take_audio_stats(&self) -> (u64, u64, u64, u64) {
+        let s = unsafe { &*self.state };
+        (s.audio_blocks.swap(0, Ordering::Relaxed), s.audio_frames.swap(0, Ordering::Relaxed), s.audio_peak.swap(0, Ordering::Relaxed), s.audio_skipped.swap(0, Ordering::Relaxed))
+    }
+
     /// True when the system ended the capture by itself.
     pub fn ended(&self) -> bool { unsafe { (*self.state).stopped.load(Ordering::Relaxed) } }
 
@@ -461,8 +549,28 @@ impl Capture {
             objc_release(s.stream);
             objc_release(s.output);
             dispatch_release(s.queue);
+            if !s.audio_queue.is_null() {
+                dispatch_sync_f(s.audio_queue, null_mut(), nothing);
+                dispatch_release(s.audio_queue);
+            }
             drop(Box::from_raw(self.state));
         }
+    }
+}
+
+// ---- permissions ----
+
+/// True when macOS lets this program record the screen (and the system's sound).
+pub fn screen_allowed() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
+
+/// Makes macOS show its two permission dialogs (once each) and list this program in
+/// System Settings > Privacy & Security, under Screen & System Audio Recording and Accessibility.
+pub fn request_access() {
+    unsafe {
+        CGRequestScreenCaptureAccess();
+        let options = CFDictionaryCreate(null(), &kAXTrustedCheckOptionPrompt, &kCFBooleanTrue, 1, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks);
+        AXIsProcessTrustedWithOptions(options);
+        CFRelease(options);
     }
 }
 

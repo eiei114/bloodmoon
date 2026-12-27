@@ -10,6 +10,7 @@ pub const T_BYE: u8 = 4;
 pub const T_PING: u8 = 5;
 pub const T_PONG: u8 = 6;
 pub const T_INPUT: u8 = 7;
+pub const T_AUDIO: u8 = 8;
 pub const DIR_TO_VIEWER: u8 = 0;
 pub const DIR_TO_SENDER: u8 = 1;
 pub const HDR: usize = 16;
@@ -21,6 +22,9 @@ pub const HELLO_MAGIC: &[u8; 8] = b"SAKUSAKU";
 pub const PING_MAGIC: &[u8; 8] = b"SKPING__";
 pub const PONG_MAGIC: &[u8; 8] = b"SKPONG__";
 pub const EVENT: usize = 12;
+/// Sound travels as 48 kHz stereo, 16-bit, in datagrams of at most this many frames (5.3 ms).
+pub const AUDIO_FRAMES: usize = 256;
+pub const AUDIO_HDR: usize = 16;
 /// How many recent input events ride along in every input datagram, so one lost datagram loses nothing.
 pub const INPUT_WINDOW: usize = 16;
 
@@ -117,7 +121,7 @@ pub fn parse_size(s: &str) -> (i32, i32) {
 
 /// What the viewer asks the sender to stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Params { pub width: u16, pub height: u16, pub fps: u16, pub kbps: u32 }
+pub struct Params { pub width: u16, pub height: u16, pub fps: u16, pub kbps: u32, pub audio: bool }
 
 #[repr(C)]
 struct PollFd { fd: c_int, events: i16, revents: i16 }

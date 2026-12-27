@@ -65,15 +65,90 @@ mod mac {
         })
     }
 
+    /// What runs on the audio queue for every block of sound: split, encrypt, send.
+    fn audio_sender(sock: UdpSocket, key: [u8; 32], peer: Arc<AtomicU64>) -> Box<dyn FnMut(&[i16], u64) + Send> {
+        let mut sealer = Sealer::new(key, DIR_TO_VIEWER);
+        let mut plain = [0u8; AUDIO_HDR + AUDIO_FRAMES * 4];
+        let mut dgram = [0u8; MAX_DGRAM];
+        let mut seq = 0u32;
+        Box::new(move |pcm: &[i16], capture_us: u64| {
+            let Some(to) = unpack(peer.load(Ordering::Relaxed)) else { return };
+            for (i, part) in pcm.chunks(AUDIO_FRAMES * 2).enumerate() {
+                seq = seq.wrapping_add(1);
+                plain[0..4].copy_from_slice(&seq.to_le_bytes());
+                plain[4..6].copy_from_slice(&((part.len() / 2) as u16).to_le_bytes());
+                plain[6] = 2; plain[7] = 0;
+                plain[8..16].copy_from_slice(&(capture_us + (i * AUDIO_FRAMES) as u64 * 1_000_000 / 48_000).to_le_bytes());
+                for (j, sample) in part.iter().enumerate() { plain[AUDIO_HDR + j * 2..AUDIO_HDR + j * 2 + 2].copy_from_slice(&sample.to_le_bytes()); }
+                let len = sealer.seal(T_AUDIO, &plain[..AUDIO_HDR + part.len() * 2], &mut dgram);
+                let _ = sock.send_to(&dgram[..len], to);
+            }
+        })
+    }
+
+    /// "12-28 03:45:01", local time, for the log.
+    fn stamp() -> String {
+        extern "C" { fn time(t: *mut i64) -> i64; fn localtime_r(t: *const i64, out: *mut [i32; 14]) -> *mut [i32; 14]; }
+        let mut tm = [0i32; 14]; // struct tm: sec, min, hour, mday, mon, ...
+        unsafe { let now = time(std::ptr::null_mut()); localtime_r(&now, &mut tm); }
+        format!("{:02}-{:02} {:02}:{:02}:{:02}", tm[4] + 1, tm[3], tm[2], tm[1], tm[0])
+    }
+    macro_rules! log { ($($arg:tt)*) => { eprintln!("{} {}", stamp(), format!($($arg)*)) } }
+
     pub fn run() {
-        let key = load_key(&arg("--key", &default_key_path())).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
+        let yes = |ok: bool| if ok { "allowed" } else { "not allowed" };
+        if flag("--ask") {
+            // Makes macOS show its permission dialogs and list this program in System Settings.
+            glue::request_access();
+            // The dialogs belong to this process: stay a moment so they are not withdrawn with it.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            log!("permissions: screen recording {}, accessibility {}", yes(glue::screen_allowed()), yes(glue::input_allowed()));
+            return;
+        }
+        // As a login service (--service) this program only starts working once macOS allows both screen
+        // recording and input. Until then it leaves again; launchd starts it anew every few seconds,
+        // because a running program does not see a screen recording permission granted after it started.
+        let service = flag("--service");
+        let waiting = format!("{}/Library/Application Support/sakusaku/waiting", std::env::var("HOME").unwrap_or_default());
+        if service && !(glue::screen_allowed() && glue::input_allowed()) {
+            // Said once an hour, not at every start.
+            let said = std::fs::metadata(&waiting).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() < 3600);
+            if !said {
+                log!("waiting for permission in System Settings > Privacy & Security: screen recording {}, accessibility {}", yes(glue::screen_allowed()), yes(glue::input_allowed()));
+                if let Some(dir) = std::path::Path::new(&waiting).parent() { let _ = std::fs::create_dir_all(dir); }
+                let _ = std::fs::write(&waiting, "");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            std::process::exit(75);
+        }
+        if service { let _ = std::fs::remove_file(&waiting); }
+        let key = load_key(&arg("--key", &default_key_path())).unwrap_or_else(|e| { log!("{e}"); std::process::exit(2) });
         let (w, h) = parse_size(&arg("--size", "1280x832"));
-        let default = Params { width: w as u16, height: h as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps") };
-        let sock = UdpSocket::bind(arg("--bind", "0.0.0.0:47810")).expect("bind");
+        let default = Params { width: w as u16, height: h as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: false };
+        let show_stats = flag("--stats");
+        let bind = arg("--bind", "0.0.0.0:47810");
+        let sock = match UdpSocket::bind(&bind) {
+            Ok(sock) => sock,
+            Err(e) if service && e.kind() == std::io::ErrorKind::AddrInUse => {
+                // A sender started by hand holds the port: the service takes over from it.
+                log!("{bind} is in use: stopping a sender that was started by hand");
+                let _ = std::process::Command::new("/usr/bin/pkill").args(["-x", "sk-send"]).status();
+                let mut tries = 0;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    match UdpSocket::bind(&bind) {
+                        Ok(sock) => break sock,
+                        Err(_) if tries < 20 => tries += 1,
+                        Err(e) => { log!("{bind}: {e}"); std::process::exit(1) }
+                    }
+                }
+            }
+            Err(e) => { log!("{bind}: {e}"); std::process::exit(1) }
+        };
         sock.set_nonblocking(true).unwrap();
         let marked = mark_interactive(sock.as_raw_fd());
         if !glue::input_allowed() {
-            eprintln!("warning: no Accessibility permission, keyboard and mouse input will be ignored by macOS");
+            log!("warning: no Accessibility permission, keyboard and mouse input will be ignored by macOS");
         }
         let peer = Arc::new(AtomicU64::new(0));
         let mut current: Option<SocketAddr> = None;
@@ -87,7 +162,7 @@ mod mac {
         let mut inbuf = [0u8; 512];
         let mut ctl = [0u8; 512];
         let mut out = [0u8; 256];
-        eprintln!("sk-send ready{}", if marked { " (traffic marked as interactive video)" } else { "" });
+        log!("sk-send ready{}", if marked { " (traffic marked as interactive video)" } else { "" });
 
         loop {
             // With no viewer there is nothing to time out: sleep until a datagram arrives.
@@ -123,10 +198,11 @@ mod mac {
                                 height: u16::from_le_bytes(ctl[18..20].try_into().unwrap()),
                                 fps: u16::from_le_bytes(ctl[20..22].try_into().unwrap()),
                                 kbps: u32::from_le_bytes(ctl[22..26].try_into().unwrap()),
+                                audio: o.len >= 27 && ctl[26] & 1 != 0,
                             }
                         } else { default };
                         if fresh || current != Some(from) {
-                            eprintln!("viewer {from} connected: {}x{} {} fps {} kbps", asked.width, asked.height, asked.fps, asked.kbps);
+                            log!("viewer {from} connected: {}x{} {} fps {} kbps{}", asked.width, asked.height, asked.fps, asked.kbps, if asked.audio { ", with sound" } else { "" });
                             last_input_seq = 0;
                             if let Some((c, _)) = &capture { c.request_keyframe(); }
                         }
@@ -141,7 +217,7 @@ mod mac {
                     }
                     T_BYE if o.session == session && o.counter > counter && current.is_some() => {
                         counter = o.counter;
-                        eprintln!("viewer left");
+                        log!("viewer left");
                         current = None;
                         peer.store(0, Ordering::Relaxed);
                         want = None;
@@ -167,7 +243,7 @@ mod mac {
             let lost = current.is_some() && now - last_hello > 3_000_000;
             let ended = capture.as_ref().is_some_and(|(c, _)| c.ended());
             if lost || ended {
-                eprintln!("{}", if lost { "viewer timed out" } else { "capture ended" });
+                log!("{}", if lost { "viewer timed out" } else { "capture ended" });
                 current = None;
                 peer.store(0, Ordering::Relaxed);
                 want = None;
@@ -176,17 +252,18 @@ mod mac {
 
             // Capture runs exactly while a viewer wants it.
             if capture.as_ref().map(|(_, p)| *p) != want {
-                if let Some((c, _)) = capture.take() { c.stop(); eprintln!("capture stopped"); }
+                if let Some((c, _)) = capture.take() { c.stop(); log!("capture stopped"); }
                 if let Some(p) = want {
                     let sink = sender(sock.try_clone().expect("socket"), key, peer.clone(), sent.clone());
-                    match Capture::start(p.width as i32, p.height as i32, p.fps as i32, p.kbps as i32, sink) {
+                    let audio = p.audio.then(|| audio_sender(sock.try_clone().expect("socket"), key, peer.clone()));
+                    match Capture::start(p.width as i32, p.height as i32, p.fps as i32, p.kbps as i32, sink, audio) {
                         Ok(c) => { capture = Some((c, p)); st_at = now; seen = [0, 0, 0, sent.frames.load(Ordering::Relaxed), sent.bytes.load(Ordering::Relaxed), sent.send_us.load(Ordering::Relaxed)]; }
-                        Err(e) => { eprintln!("{e}"); want = None; current = None; peer.store(0, Ordering::Relaxed); }
+                        Err(e) => { log!("{e}"); want = None; current = None; peer.store(0, Ordering::Relaxed); }
                     }
                 }
             }
             if let Some((c, _)) = &capture {
-                if now - st_at > 5_000_000 {
+                if show_stats && now - st_at > 5_000_000 {
                     let (n, deliver, encode) = c.totals();
                     let total = [n, deliver, encode, sent.frames.load(Ordering::Relaxed), sent.bytes.load(Ordering::Relaxed), sent.send_us.load(Ordering::Relaxed)];
                     let d: Vec<f64> = total.iter().zip(seen).map(|(t, s)| (t - s) as f64).collect();
@@ -194,6 +271,10 @@ mod mac {
                     if d[0] > 0.0 && d[3] > 0.0 {
                         eprintln!("send: {:.1} fps, {:.0} kbps, display->captured {:.2} ms, captured->encoded {:.2} ms, encoded->sent {:.2} ms",
                             d[3] / secs, d[4] * 8.0 / 1000.0 / secs, d[1] / 1000.0 / d[0], d[2] / 1000.0 / d[0], d[5] / 1000.0 / d[3]);
+                    }
+                    let (blocks, frames, peak, skipped) = c.take_audio_stats();
+                    if blocks + skipped > 0 {
+                        eprintln!("sound: {:.1} blocks/s of {} frames, loudest sample {peak} of 32767, {skipped} blocks in an unknown format", blocks as f64 / secs, if blocks > 0 { frames / blocks } else { 0 });
                     }
                     seen = total;
                     st_at = now;

@@ -43,6 +43,7 @@ int main(int argc, char **argv) {
     OFF("FRAME_HEIGHT", AVFrame, height); OFF("FRAME_FORMAT", AVFrame, format);
     C("DRM_DESC_SIZE", sizeof(AVDRMFrameDescriptor)); C("DRM_MAX_PLANES", AV_DRM_MAX_PLANES);
     V(SDL_EVENT_USER);
+    V(SDL_INIT_AUDIO); V(SDL_AUDIO_S16LE); V(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
     OFF("DRM_NB_OBJECTS", AVDRMFrameDescriptor, nb_objects); OFF("DRM_OBJECTS", AVDRMFrameDescriptor, objects);
     C("DRM_OBJECT_SIZE", sizeof(AVDRMObjectDescriptor)); OFF("DRM_OBJECT_FD", AVDRMObjectDescriptor, fd);
     OFF("DRM_OBJECT_MODIFIER", AVDRMObjectDescriptor, format_modifier);

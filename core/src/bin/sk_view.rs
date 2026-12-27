@@ -10,7 +10,7 @@ fn main() { linux::run() }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use sakusaku::glue_linux::{Decoder, Picture, Window};
+    use sakusaku::glue_linux::{Audio, Decoder, Picture, Window};
     use sakusaku::*;
     use std::collections::VecDeque;
     use std::net::UdpSocket;
@@ -96,7 +96,7 @@ mod linux {
         if !host.contains(':') { host.push_str(":47810"); }
         let (ww, wh) = parse_size(&arg("--window", "1024x666"));
         let (sw, sh) = parse_size(&arg("--size", "1280x832"));
-        let params = Params { width: sw as u16, height: sh as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps") };
+        let params = Params { width: sw as u16, height: sh as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: !flag("--no-audio") };
         let show_stats = flag("--stats");
         let sock = UdpSocket::bind("0.0.0.0:0").expect("bind");
         sock.connect(&host).unwrap_or_else(|e| { eprintln!("{host}: {e}"); finish(2) });
@@ -107,6 +107,13 @@ mod linux {
         let test_phase = std::env::var("SK_TEST_PHASE").is_ok();
         let mut lcg = mono_us();
         let refresh_hz: f64 = arg("--refresh", "60.001").parse().unwrap_or(60.0);
+        // Sound is optional: without an output device the stream still shows.
+        let (mut st_sound, mut st_sound_age) = (0u64, 0u64);
+        // The number of the last sound datagram played, and the capture time the one after it must carry.
+        let (mut sound_seq, mut sound_next) = (0u32, 0u64);
+        let mut audio = if params.audio {
+            Audio::open(arg("--audio-cushion", "10").parse().unwrap_or(10)).map_err(|e| eprintln!("{e}")).ok()
+        } else { None };
         let mut decoder = Decoder::open(arg("--decoder", "vaapi") == "vaapi").unwrap_or_else(|e| { eprintln!("{e}"); finish(1) });
 
         let mut sealer = Sealer::new(key, DIR_TO_SENDER);
@@ -135,6 +142,24 @@ mod linux {
             // The network: file every datagram that has arrived, decode the frames they complete.
             while let Ok(n) = sock.recv(&mut dgram) {
                 let Some(o) = open(&key, DIR_TO_VIEWER, &dgram[..n], &mut plain) else { continue };
+                if o.kind == T_AUDIO {
+                    // seq u32 | frames u16 | channels u8 | 0 | capture_us u64 | samples
+                    if let Some(a) = audio.as_mut() {
+                        let frames = if o.len >= AUDIO_HDR { u16::from_le_bytes([plain[4], plain[5]]) as usize } else { 0 };
+                        if frames > 0 && plain[6] == 2 && o.len == AUDIO_HDR + frames * 4 {
+                            let seq = u32::from_le_bytes(plain[0..4].try_into().unwrap());
+                            let captured = u64::from_le_bytes(plain[8..16].try_into().unwrap());
+                            // One that was overtaken on the way is left out. (A sender that started anew counts from 1 again.)
+                            let step = seq.wrapping_sub(sound_seq) as i32;
+                            if step <= 0 && step > -64 { continue; }
+                            a.push(&plain[AUDIO_HDR..o.len], step == 1 && captured.abs_diff(sound_next) < 2000);
+                            sound_seq = seq;
+                            sound_next = captured + frames as u64 * 1_000_000 / 48_000;
+                            st_sound += 1; st_sound_age += now_us().saturating_sub(captured);
+                        }
+                    }
+                    continue;
+                }
                 let Some(len) = rx.take(&o, &plain) else { continue };
                 let t0 = mono_us();
                 match decoder.decode(&rx.frame[..len]) {
@@ -197,6 +222,7 @@ mod linux {
                 hello[18..20].copy_from_slice(&params.height.to_le_bytes());
                 hello[20..22].copy_from_slice(&params.fps.to_le_bytes());
                 hello[22..26].copy_from_slice(&params.kbps.to_le_bytes());
+                hello[26] = audio.is_some() as u8; // bit 0: send the sound too
                 let n = sealer.seal(T_HELLO, &hello, &mut out);
                 let _ = sock.send(&out[..n]);
                 last_hello = now;
@@ -206,6 +232,11 @@ mod linux {
                     eprintln!("view: {:.1} fps decoded, {:.1} fps shown, lost {}, display->decoded {:.2} ms, display->shown {:.2} ms (clock offset included), decode {:.2} ms, present {:.2} ms",
                         st_frames as f64 / 2.0, st_shown as f64 / 2.0, rx.lost, st_age as f64 / 1000.0 / st_frames as f64, st_shown_age as f64 / 1000.0 / st_shown as f64,
                         st_dec as f64 / 1000.0 / st_frames as f64, st_pres as f64 / 1000.0 / st_shown as f64);
+                }
+                if let Some(a) = audio.as_mut() {
+                    let (n, queued, late, shortened, cushion) = a.take_stats();
+                    if n > 0 { eprintln!("sound: {:.0} datagrams/s, captured->arrived {:.2} ms (clock offset included), {queued:.1} ms queued on arrival, cushion {cushion} ms, {late} came late, queue shortened {shortened} times", n as f64 / 2.0, st_sound_age as f64 / st_sound.max(1) as f64 / 1000.0); }
+                    st_sound = 0; st_sound_age = 0;
                 }
                 if feedback {
                     let mut f = win.take_feedback();
@@ -232,6 +263,7 @@ mod linux {
             if repeats > 0 { wait_us = wait_us.min(8_000u64.saturating_sub(now - last_input)); }
             wait_readable2(sock.as_raw_fd(), win.fd(), wait_us.div_ceil(1000) as i32);
         }
+        if let Some(a) = audio { a.close(); }
         win.close();
         finish(0)
     }

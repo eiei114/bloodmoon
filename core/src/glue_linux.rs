@@ -490,6 +490,124 @@ impl Window {
     }
 }
 
+// ---- sound ----
+// The Mac's sound arrives as 48 kHz stereo, 16-bit, a few milliseconds per datagram, and goes to the
+// default output through SDL. How much is still queued when a datagram arrives is the cushion against
+// late datagrams, and it is all delay: it starts small, grows when datagrams do come late, shrinks
+// again when they stop doing so, and whatever the queue holds beyond it is cut away.
+
+#[repr(C)]
+struct AudioSpec { format: u32, channels: c_int, freq: c_int }
+
+extern "C" {
+    fn SDL_InitSubSystem(flags: u32) -> bool;
+    fn SDL_SetHint(name: *const c_char, value: *const c_char) -> bool;
+    fn SDL_OpenAudioDeviceStream(device: u32, spec: *const AudioSpec, callback: *const c_void, userdata: *mut c_void) -> *mut c_void;
+    fn SDL_ResumeAudioStreamDevice(stream: *mut c_void) -> bool;
+    fn SDL_PutAudioStreamData(stream: *mut c_void, data: *const c_void, len: c_int) -> bool;
+    fn SDL_GetAudioStreamQueued(stream: *mut c_void) -> c_int;
+    fn SDL_ClearAudioStream(stream: *mut c_void) -> bool;
+    fn SDL_DestroyAudioStream(stream: *mut c_void);
+}
+
+const AUDIO_MS: i32 = 48 * 4; // bytes per millisecond
+const CUSHION_MAX: i32 = 80 * AUDIO_MS;
+const CUSHION_STEP: i32 = 5 * AUDIO_MS;
+
+pub struct Audio {
+    stream: *mut c_void,
+    silence: Vec<u8>,
+    /// The smallest cushion (what was asked for) and the one in use now, in bytes.
+    floor: i32,
+    cushion: i32,
+    /// The lowest queue seen on arrival and the datagrams counted, in the current stretch of about two seconds.
+    low: i32,
+    seen: u32,
+    /// Datagrams since one last came late.
+    calm: u32,
+    /// Bytes of arriving sound still to be left out, to shorten a queue that is longer than the cushion.
+    skip: i32,
+    /// Since the last `take_stats`: datagrams played, sum of the queue length seen on arrival (bytes),
+    /// datagrams that came too late, times the queue was shortened.
+    stats: (u64, u64, u64, u64),
+    /// Measurement aid (SK_AUDIO_DUMP=path): everything that is played is also written to this file.
+    dump: Option<std::fs::File>,
+}
+
+impl Audio {
+    /// Opens the default output. `cushion_ms` is the smallest cushion.
+    pub fn open(cushion_ms: i32) -> Result<Audio, String> {
+        unsafe {
+            // A small device buffer: the default adds about 20 ms.
+            SDL_SetHint(c"SDL_AUDIO_DEVICE_SAMPLE_FRAMES".as_ptr(), c"256".as_ptr());
+            if !SDL_InitSubSystem(k::SDL_INIT_AUDIO as u32) { return Err(format!("sound: {}", sdl_error())); }
+            let spec = AudioSpec { format: k::SDL_AUDIO_S16LE as u32, channels: 2, freq: 48000 };
+            let stream = SDL_OpenAudioDeviceStream(k::SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK as u32, &spec, null(), null_mut());
+            if stream.is_null() { return Err(format!("sound: {}", sdl_error())); }
+            SDL_ResumeAudioStreamDevice(stream);
+            let floor = cushion_ms.clamp(0, 80) * AUDIO_MS;
+            Ok(Audio { stream, silence: vec![0u8; CUSHION_MAX as usize], floor, cushion: floor, low: i32::MAX, seen: 0, calm: 0, skip: 0, stats: (0, 0, 0, 0),
+                dump: std::env::var("SK_AUDIO_DUMP").ok().and_then(|path| std::fs::File::create(path).ok()) })
+        }
+    }
+
+    /// Queues samples (16-bit little-endian, left and right alternating). `follows` says that they
+    /// continue the datagram before without a gap: then an empty queue means they came late, and not
+    /// that the Mac was silent in between.
+    pub fn push(&mut self, pcm: &[u8], follows: bool) {
+        unsafe {
+            let mut queued = SDL_GetAudioStreamQueued(self.stream).max(0);
+            if queued > self.cushion + 150 * AUDIO_MS {
+                // A stall on this side: what piled up is old.
+                SDL_ClearAudioStream(self.stream);
+                queued = 0;
+                self.stats.3 += 1;
+            } else if queued == 0 && follows {
+                self.stats.2 += 1;
+                self.calm = 0;
+                self.cushion = (self.cushion + CUSHION_STEP).min(CUSHION_MAX);
+            }
+            if queued == 0 {
+                SDL_PutAudioStreamData(self.stream, self.silence.as_ptr() as *const c_void, self.cushion);
+                (self.low, self.seen, self.skip) = (i32::MAX, 0, 0);
+            } else {
+                self.low = self.low.min(queued);
+                self.seen += 1;
+                self.calm += 1;
+                if self.seen >= 400 {
+                    // In two seconds the queue never went below `low`: what is above the cushion is only delay.
+                    let excess = self.low - self.cushion;
+                    if excess > CUSHION_STEP { self.skip = excess; self.stats.3 += 1; }
+                    (self.low, self.seen) = (i32::MAX, 0);
+                }
+                if self.calm >= 12000 {
+                    // A minute without a late datagram: try a smaller cushion again.
+                    self.calm = 0;
+                    self.cushion = (self.cushion - CUSHION_STEP).max(self.floor);
+                }
+            }
+            self.stats.0 += 1;
+            self.stats.1 += queued as u64;
+            if self.skip > 0 {
+                let whole = self.skip >= pcm.len() as i32;
+                self.skip = if whole { self.skip - pcm.len() as i32 } else { 0 };
+                if whole { return; }
+            }
+            SDL_PutAudioStreamData(self.stream, pcm.as_ptr() as *const c_void, pcm.len() as c_int);
+            if let Some(file) = self.dump.as_mut() { use std::io::Write; let _ = file.write_all(pcm); }
+        }
+    }
+
+    /// (datagrams, average queue in ms when one arrived, datagrams that came too late, times the queue
+    /// was shortened, the cushion in ms) since the last call.
+    pub fn take_stats(&mut self) -> (u64, f64, u64, u64, i32) {
+        let (n, queued, late, shortened) = std::mem::take(&mut self.stats);
+        (n, if n > 0 { queued as f64 / n as f64 / AUDIO_MS as f64 } else { 0.0 }, late, shortened, self.cushion / AUDIO_MS)
+    }
+
+    pub fn close(self) { unsafe { SDL_DestroyAudioStream(self.stream) } }
+}
+
 // ---- when a frame actually reaches the screen (Wayland wp_presentation) ----
 // Asked for only with --stats. The compositor reports, for each swap, the moment the picture went
 // out to the display, whether that waited for the display's refresh, and whether the window's own
