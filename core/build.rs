@@ -13,12 +13,25 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", build.display());
     println!("cargo:rustc-link-lib=static=skcore");
     println!("cargo:rerun-if-changed={}", build.join("libskcore.a").display());
+    println!("cargo:rustc-check-cfg=cfg(sk_opus)");
     if !platform { return; }
     if macos {
-        for f in ["ApplicationServices", "Foundation", "ScreenCaptureKit", "VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"] {
+        for f in ["ApplicationServices", "Foundation", "ScreenCaptureKit", "VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation", "CoreAudio"] {
             println!("cargo:rustc-link-lib=framework={f}");
         }
+        // Opus for the sound, linked statically so that the sender needs nothing installed where it runs.
+        // Without the library the sound goes out uncompressed.
+        let dirs = [std::env::var("SK_OPUS_LIB").unwrap_or_default(), "/opt/homebrew/opt/opus/lib".into(), "/usr/local/opt/opus/lib".into()];
+        if let Some(dir) = dirs.iter().find(|d| !d.is_empty() && PathBuf::from(d).join("libopus.a").exists()) {
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=static=opus");
+            println!("cargo:rustc-cfg=sk_opus");
+        }
         return;
+    }
+    if Command::new("pkg-config").args(["--exists", "opus"]).status().is_ok_and(|s| s.success()) {
+        println!("cargo:rustc-link-lib=opus");
+        println!("cargo:rustc-cfg=sk_opus");
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let source = root.join("tools/gen-ffi.c");

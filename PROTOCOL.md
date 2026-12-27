@@ -58,11 +58,19 @@ replayed datagram harmless. Input is accepted only from the session that is bein
 
 One more datagram type: 8 sound (sender to viewer).
 
-Hello may carry one more byte after `kbps`: flags, bit 0 = send the sound too. A sender that does not
-know the flag ignores it; a viewer that does not send it gets no sound.
+Hello may carry one more byte after `kbps`: flags. Bit 0 = send the sound too, bit 1 = the viewer
+decodes Opus. A sender that does not know the byte ignores it; a viewer that does not send it gets no
+sound.
 
-Sound: `seq u32 | frames u16 | channels u8 (2) | 0 | capture_us u64 | samples`. The samples are 48 kHz,
-signed 16-bit little-endian, left and right alternating, at most 256 frames (5.3 ms) per datagram.
-`seq` counts sound datagrams from 1 per capture. `capture_us` is the sender's wall clock for the first
-frame. Silence is not sent: after a pause, `seq` goes on but `capture_us` jumps, which is how the viewer
-tells a pause from a datagram that came late. Lost sound is not repeated.
+Sound: `seq u32 | frames u16 | channels u8 (2) | codec u8 | capture_us u64 | data`. `seq` counts sound
+datagrams from 1 per capture. `capture_us` is the sender's wall clock for the first frame. The sound
+is 48 kHz stereo.
+
+| codec | data |
+|---|---|
+| 0 | the samples: signed 16-bit little-endian, left and right alternating, at most 256 frames |
+| 1 | one Opus packet of `frames` frames (480 = 10 ms), sent only when the hello had bit 1 |
+
+Silence is not sent (after 20 ms of it): after a pause, `seq` goes on but `capture_us` jumps, which is
+how the viewer tells a pause from a datagram that came late or was lost. Lost sound is not repeated;
+with Opus the decoder makes up to three lost packets up from the sound before them.

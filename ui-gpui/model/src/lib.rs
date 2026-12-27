@@ -13,6 +13,7 @@ pub const RATES: [&str; 4] = ["5000", "10000", "20000", "40000"];
 pub const RATE_LABELS: [&str; 4] = ["5 Mbps", "10 Mbps", "20 Mbps", "40 Mbps"];
 pub const MODES: [&str; 2] = ["Windowed", "Fullscreen"];
 pub const DECODERS: [&str; 2] = ["Hardware", "Software"];
+pub const SOUNDS: [&str; 2] = ["On", "Off"];
 pub const MAX_HOSTS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +48,7 @@ pub struct State {
     pub rate_ix: usize,
     pub mode_ix: usize,
     pub decoder_ix: usize,
+    pub sound_ix: usize,
     /// Counts the asks sent so far; answers are filed under the round they belong to.
     pub round: u64,
     /// True between an ask and the moment its answers are read.
@@ -58,7 +60,7 @@ impl Default for State {
     fn default() -> State {
         State {
             hosts: Vec::new(), page: Page::Computers, sel: 0, adding: false, add_text: String::new(), deleting: false,
-            size_ix: 0, fps_ix: 1, rate_ix: 1, mode_ix: 0, decoder_ix: 0, round: 0, waiting: false, note: String::new(),
+            size_ix: 0, fps_ix: 1, rate_ix: 1, mode_ix: 0, decoder_ix: 0, sound_ix: 0, round: 0, waiting: false, note: String::new(),
         }
     }
 }
@@ -88,6 +90,7 @@ pub enum Msg {
     SetRate(usize),
     SetMode(usize),
     SetDecoder(usize),
+    SetSound(usize),
 }
 
 /// What the window code must do after a message.
@@ -183,6 +186,7 @@ pub fn update(s: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::SetRate(i) => set(&mut s.rate_ix, i, RATES.len(), &mut out),
         Msg::SetMode(i) => set(&mut s.mode_ix, i, MODES.len(), &mut out),
         Msg::SetDecoder(i) => set(&mut s.decoder_ix, i, DECODERS.len(), &mut out),
+        Msg::SetSound(i) => set(&mut s.sound_ix, i, SOUNDS.len(), &mut out),
     }
     out
 }
@@ -207,6 +211,7 @@ pub fn parse_conf(text: &str, s: &mut State) {
             "rate" => s.rate_ix = index_or(v, RATES.len(), 1),
             "mode" => s.mode_ix = index_or(v, MODES.len(), 0),
             "decoder" => s.decoder_ix = index_or(v, DECODERS.len(), 0),
+            "sound" => s.sound_ix = index_or(v, SOUNDS.len(), 0),
             _ => {}
         }
     }
@@ -215,7 +220,7 @@ pub fn parse_conf(text: &str, s: &mut State) {
 pub fn render_conf(s: &State) -> String {
     let mut out = String::new();
     for h in &s.hosts { out.push_str(&format!("host={}|{}\n", h.name, h.addr)); }
-    out.push_str(&format!("size={}\nfps={}\nrate={}\nmode={}\ndecoder={}\n", s.size_ix, s.fps_ix, s.rate_ix, s.mode_ix, s.decoder_ix));
+    out.push_str(&format!("size={}\nfps={}\nrate={}\nmode={}\ndecoder={}\nsound={}\n", s.size_ix, s.fps_ix, s.rate_ix, s.mode_ix, s.decoder_ix, s.sound_ix));
     out
 }
 
@@ -227,6 +232,7 @@ pub fn launch_args(s: &State, self_path: &str) -> Vec<String> {
         "--window", &format!("1024x{}", 1024 * hgt / w), "--fps", FPS[s.fps_ix], "--kbps", RATES[s.rate_ix],
         "--decoder", if s.decoder_ix == 0 { "vaapi" } else { "software" }].iter().map(|x| x.to_string()).collect();
     if s.mode_ix == 1 { a.push("--fullscreen".to_string()); }
+    if s.sound_ix == 1 { a.push("--no-audio".to_string()); }
     a.extend(["--return".to_string(), self_path.to_string(), "--return-arg".to_string(), s.sel.to_string()]);
     a
 }
@@ -264,7 +270,12 @@ mod tests {
         let mut again = State::default();
         parse_conf(&render_conf(&s), &mut again);
         assert_eq!(again.hosts, s.hosts);
-        assert_eq!((again.size_ix, again.fps_ix, again.rate_ix, again.mode_ix, again.decoder_ix), (2, 1, 1, 0, 0));
+        assert_eq!((again.size_ix, again.fps_ix, again.rate_ix, again.mode_ix, again.decoder_ix, again.sound_ix), (2, 1, 1, 0, 0, 0));
+        // The sound setting is saved like the others.
+        assert_eq!(update(&mut again, Msg::SetSound(1)).len(), 1);
+        let mut third = State::default();
+        parse_conf(&render_conf(&again), &mut third);
+        assert_eq!(third.sound_ix, 1);
     }
 
     #[test]
@@ -333,6 +344,10 @@ mod tests {
         let joined = a.join(" ");
         assert!(joined.starts_with("sk-view --host 192.168.0.16 --title Mac (LAN) - sakusaku --size 1920x1248 --window 1024x665 --fps 60 --kbps 10000 --decoder vaapi --fullscreen"), "{joined}");
         assert!(joined.ends_with("--return /bin/launcher --return-arg 0"));
+        // Sound is on unless switched off.
+        assert!(!joined.contains("--no-audio"));
+        s.sound_ix = 1;
+        assert!(launch_args(&s, "/bin/launcher").join(" ").contains("--fullscreen --no-audio --return"));
         let mut t = two_hosts();
         assert_eq!(apply_args(&mut t, &["x".into(), "--back".into(), "1".into()]), None);
         assert_eq!((t.page, t.sel), (Page::Apps, 1));

@@ -34,8 +34,9 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <key>CFBundleName</key><string>sakusaku-send</string>
 <key>CFBundleExecutable</key><string>sakusaku-send</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.4</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>NSAudioCaptureUsageDescription</key><string>Sends the sound of this Mac to the sakusaku viewer.</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
 EOF

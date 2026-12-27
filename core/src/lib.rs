@@ -25,6 +25,10 @@ pub const EVENT: usize = 12;
 /// Sound travels as 48 kHz stereo, 16-bit, in datagrams of at most this many frames (5.3 ms).
 pub const AUDIO_FRAMES: usize = 256;
 pub const AUDIO_HDR: usize = 16;
+/// How the samples of a sound datagram are packed: as they are, or as one Opus packet of OPUS_FRAMES frames (10 ms).
+pub const AUDIO_PCM: u8 = 0;
+pub const AUDIO_OPUS: u8 = 1;
+pub const OPUS_FRAMES: usize = 480;
 /// How many recent input events ride along in every input datagram, so one lost datagram loses nothing.
 pub const INPUT_WINDOW: usize = 16;
 
@@ -121,7 +125,7 @@ pub fn parse_size(s: &str) -> (i32, i32) {
 
 /// What the viewer asks the sender to stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Params { pub width: u16, pub height: u16, pub fps: u16, pub kbps: u32, pub audio: bool }
+pub struct Params { pub width: u16, pub height: u16, pub fps: u16, pub kbps: u32, pub audio: bool, pub opus: bool }
 
 #[repr(C)]
 struct PollFd { fd: c_int, events: i16, revents: i16 }

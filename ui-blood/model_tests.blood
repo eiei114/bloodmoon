@@ -22,7 +22,12 @@ test "conf round trip and bad values" {
     let again = State { hosts: Vec.new<Host>() }
     parse_conf(render_conf(s), mut again)
     assert again.hosts.len() == 2 && again.hosts[0].name == "Mac (LAN)" && again.hosts[1].addr == "10.0.0.9"
-    assert again.size_ix == 2 && again.fps_ix == 1 && again.rate_ix == 1 && again.mode_ix == 0 && again.decoder_ix == 0
+    assert again.size_ix == 2 && again.fps_ix == 1 && again.rate_ix == 1 && again.mode_ix == 0 && again.decoder_ix == 0 && again.sound_ix == 0
+    // The sound setting is saved like the others.
+    assert update(mut again, .SetSound(1)).len() == 1
+    let third = State { hosts: Vec.new<Host>() }
+    parse_conf(render_conf(again), mut third)
+    assert third.sound_ix == 1
 }
 
 test "status survives a refresh until the answers arrive" {
@@ -91,6 +96,10 @@ test "viewer arguments" {
     let joined = std.text.join(a, " ")
     assert joined.starts_with("sk-view --host 192.168.0.16 --title Mac (LAN) - sakusaku --size 1920x1248 --window 1024x665 --fps 60 --kbps 10000 --decoder vaapi --fullscreen")
     assert joined.ends_with("--return /bin/launcher --return-arg 0")
+    // Sound is on unless switched off.
+    assert !joined.contains("--no-audio")
+    s.sound_ix = 1
+    assert std.text.join(launch_args(s, "/bin/launcher"), " ").contains("--fullscreen --no-audio --return")
     let t = two_hosts()
     let back: Vec<str> = Vec.new<str>()
     back.push("x")

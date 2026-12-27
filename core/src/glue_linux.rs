@@ -520,11 +520,14 @@ pub struct Audio {
     /// The smallest cushion (what was asked for) and the one in use now, in bytes.
     floor: i32,
     cushion: i32,
-    /// The lowest queue seen on arrival and the datagrams counted, in the current stretch of about two seconds.
+    /// The lowest queue seen on arrival and the bytes that arrived, in the current stretch of two seconds of sound.
     low: i32,
     seen: u32,
-    /// Datagrams since one last came late.
+    /// Bytes of sound since a datagram last came late, and how many of them it takes before a smaller
+    /// cushion is tried again: a minute at first, twice as long after every late datagram (up to 16 minutes),
+    /// so that a network that needs the larger cushion is not tested again and again.
     calm: u32,
+    patience: u32,
     /// Bytes of arriving sound still to be left out, to shorten a queue that is longer than the cushion.
     skip: i32,
     /// Since the last `take_stats`: datagrams played, sum of the queue length seen on arrival (bytes),
@@ -546,7 +549,7 @@ impl Audio {
             if stream.is_null() { return Err(format!("sound: {}", sdl_error())); }
             SDL_ResumeAudioStreamDevice(stream);
             let floor = cushion_ms.clamp(0, 80) * AUDIO_MS;
-            Ok(Audio { stream, silence: vec![0u8; CUSHION_MAX as usize], floor, cushion: floor, low: i32::MAX, seen: 0, calm: 0, skip: 0, stats: (0, 0, 0, 0),
+            Ok(Audio { stream, silence: vec![0u8; CUSHION_MAX as usize], floor, cushion: floor, low: i32::MAX, seen: 0, calm: 0, patience: 60_000 * AUDIO_MS as u32, skip: 0, stats: (0, 0, 0, 0),
                 dump: std::env::var("SK_AUDIO_DUMP").ok().and_then(|path| std::fs::File::create(path).ok()) })
         }
     }
@@ -564,6 +567,7 @@ impl Audio {
                 self.stats.3 += 1;
             } else if queued == 0 && follows {
                 self.stats.2 += 1;
+                if self.calm < self.patience { self.patience = (self.patience * 2).min(960_000 * AUDIO_MS as u32); }
                 self.calm = 0;
                 self.cushion = (self.cushion + CUSHION_STEP).min(CUSHION_MAX);
             }
@@ -572,27 +576,27 @@ impl Audio {
                 (self.low, self.seen, self.skip) = (i32::MAX, 0, 0);
             } else {
                 self.low = self.low.min(queued);
-                self.seen += 1;
-                self.calm += 1;
-                if self.seen >= 400 {
+                self.seen += pcm.len() as u32;
+                self.calm += pcm.len() as u32;
+                if self.seen >= 2000 * AUDIO_MS as u32 {
                     // In two seconds the queue never went below `low`: what is above the cushion is only delay.
                     let excess = self.low - self.cushion;
                     if excess > CUSHION_STEP { self.skip = excess; self.stats.3 += 1; }
                     (self.low, self.seen) = (i32::MAX, 0);
                 }
-                if self.calm >= 12000 {
-                    // A minute without a late datagram: try a smaller cushion again.
+                if self.calm >= self.patience {
+                    // Long enough without a late datagram: try a smaller cushion again.
                     self.calm = 0;
                     self.cushion = (self.cushion - CUSHION_STEP).max(self.floor);
                 }
             }
             self.stats.0 += 1;
             self.stats.1 += queued as u64;
-            if self.skip > 0 {
-                let whole = self.skip >= pcm.len() as i32;
-                self.skip = if whole { self.skip - pcm.len() as i32 } else { 0 };
-                if whole { return; }
-            }
+            // Shortening: the front of what arrives is left out, down to a part of a datagram.
+            let cut = (self.skip.max(0) as usize).min(pcm.len()) & !3;
+            self.skip -= cut as i32;
+            let pcm = &pcm[cut..];
+            if pcm.is_empty() { return; }
             SDL_PutAudioStreamData(self.stream, pcm.as_ptr() as *const c_void, pcm.len() as c_int);
             if let Some(file) = self.dump.as_mut() { use std::io::Write; let _ = file.write_all(pcm); }
         }
@@ -606,6 +610,69 @@ impl Audio {
     }
 
     pub fn close(self) { unsafe { SDL_DestroyAudioStream(self.stream) } }
+}
+
+// ---- Opus ----
+
+#[cfg(sk_opus)]
+extern "C" {
+    fn opus_decoder_create(rate: i32, channels: c_int, error: *mut c_int) -> *mut c_void;
+    fn opus_decoder_ctl(decoder: *mut c_void, request: c_int, ...) -> c_int;
+    fn opus_decode(decoder: *mut c_void, data: *const u8, len: i32, pcm: *mut i16, frames: c_int, fec: c_int) -> c_int;
+    fn opus_decoder_destroy(decoder: *mut c_void);
+}
+
+/// An Opus decoder for 48 kHz stereo. What it returns is ready for `Audio::push`.
+pub struct SoundDecoder { decoder: *mut c_void, pcm: Vec<i16> }
+
+impl SoundDecoder {
+    /// None when this build has no Opus.
+    pub fn open() -> Option<SoundDecoder> {
+        #[cfg(sk_opus)]
+        unsafe {
+            let mut error = 0;
+            let decoder = opus_decoder_create(48000, 2, &mut error);
+            if decoder.is_null() || error != 0 { return None; }
+            // Room for the longest packet there is (120 ms).
+            Some(SoundDecoder { decoder, pcm: vec![0i16; 5760 * 2] })
+        }
+        #[cfg(not(sk_opus))]
+        None
+    }
+
+    fn bytes(&self, frames: c_int) -> Option<&[u8]> {
+        if frames <= 0 { return None; }
+        Some(unsafe { std::slice::from_raw_parts(self.pcm.as_ptr() as *const u8, frames as usize * 4) })
+    }
+
+    /// The samples of one packet; None when the packet is damaged.
+    pub fn decode(&mut self, packet: &[u8]) -> Option<&[u8]> {
+        #[cfg(sk_opus)]
+        let frames = unsafe { opus_decode(self.decoder, packet.as_ptr(), packet.len() as i32, self.pcm.as_mut_ptr(), 5760, 0) };
+        #[cfg(not(sk_opus))]
+        let frames = { let _ = packet; 0 };
+        self.bytes(frames)
+    }
+
+    /// What a packet of `frames` frames that never arrived probably held, made up from the sound before it.
+    pub fn conceal(&mut self, frames: usize) -> Option<&[u8]> {
+        #[cfg(sk_opus)]
+        let frames = unsafe { opus_decode(self.decoder, null(), 0, self.pcm.as_mut_ptr(), frames.min(5760) as c_int, 0) };
+        #[cfg(not(sk_opus))]
+        let frames = { let _ = frames; 0 };
+        self.bytes(frames)
+    }
+
+    /// Forgets the sound so far: what comes next does not continue it.
+    pub fn reset(&mut self) {
+        #[cfg(sk_opus)]
+        unsafe { opus_decoder_ctl(self.decoder, 4028 /* reset state */); }
+    }
+
+    pub fn close(self) {
+        #[cfg(sk_opus)]
+        unsafe { opus_decoder_destroy(self.decoder) }
+    }
 }
 
 // ---- when a frame actually reaches the screen (Wayland wp_presentation) ----

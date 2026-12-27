@@ -239,6 +239,7 @@ impl Launcher {
             .child(self.setting("rate", "Video bitrate", &RATE_LABELS, s.rate_ix, 440., Msg::SetRate, cx))
             .child(self.setting("mode", "Display mode", &MODES, s.mode_ix, 260., Msg::SetMode, cx))
             .child(self.setting("decoder", "Video decoder", &DECODERS, s.decoder_ix, 260., Msg::SetDecoder, cx))
+            .child(self.setting("sound", "Sound", &SOUNDS, s.sound_ix, 260., Msg::SetSound, cx))
     }
 
     fn dialog(&self, title: &str, hint: String, field: Option<String>, ok: (&str, Msg), cancel: Msg, cx: &mut Context<Self>) -> Stateful<Div> {

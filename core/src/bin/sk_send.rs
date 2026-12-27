@@ -6,6 +6,9 @@
 //! of a lock, the parts of a datagram that do not change within a frame are written once per frame,
 //! statistics are differences of counters that only grow, and a subtraction that Blood's checked
 //! arithmetic caught going negative (a start time taken after "now") is gone.
+//! Sound takes the same road as video: compressed, encrypted and sent on the thread that delivers it.
+//! `--service` is the mode for the login service (tools/install-mac-service.sh), `--ask` shows the
+//! permission dialogs, `--tap-test` reports what the sound tap delivers.
 #[cfg(not(target_os = "macos"))]
 fn main() { eprintln!("sk-send runs on macOS"); }
 
@@ -22,7 +25,7 @@ mod mac {
     use std::sync::Arc;
 
     #[derive(Default)]
-    struct Sent { frames: AtomicU64, bytes: AtomicU64, send_us: AtomicU64 }
+    struct Sent { frames: AtomicU64, bytes: AtomicU64, send_us: AtomicU64, sound: AtomicU64, sound_bytes: AtomicU64, sound_us: AtomicU64, sound_blocks: AtomicU64 }
 
     /// The viewer's address as one word (0 = none), so the encoder thread reads it without a lock.
     fn pack(addr: Option<SocketAddr>) -> u64 {
@@ -65,24 +68,58 @@ mod mac {
         })
     }
 
-    /// What runs on the audio queue for every block of sound: split, encrypt, send.
-    fn audio_sender(sock: UdpSocket, key: [u8; 32], peer: Arc<AtomicU64>) -> Box<dyn FnMut(&[i16], u64) + Send> {
+    /// What runs for every block of sound, on the thread that delivers it: compress or split, encrypt, send.
+    fn audio_sender(sock: UdpSocket, key: [u8; 32], peer: Arc<AtomicU64>, sent: Arc<Sent>, opus: bool) -> glue::AudioSink {
+        fn seal(sealer: &mut Sealer, seq: &mut u32, plain: &mut [u8], frames: usize, codec: u8, capture_us: u64, len: usize, dgram: &mut [u8]) -> usize {
+            *seq = seq.wrapping_add(1);
+            plain[0..4].copy_from_slice(&seq.to_le_bytes());
+            plain[4..6].copy_from_slice(&(frames as u16).to_le_bytes());
+            plain[6] = 2;
+            plain[7] = codec;
+            plain[8..16].copy_from_slice(&capture_us.to_le_bytes());
+            sealer.seal(T_AUDIO, &plain[..AUDIO_HDR + len], dgram)
+        }
         let mut sealer = Sealer::new(key, DIR_TO_VIEWER);
         let mut plain = [0u8; AUDIO_HDR + AUDIO_FRAMES * 4];
         let mut dgram = [0u8; MAX_DGRAM];
         let mut seq = 0u32;
+        let mut encoder = if opus { glue::SoundEncoder::new(128) } else { None };
+        // For Opus: the samples that wait for a whole frame, when the first of them was played, and
+        // when the block after the newest one is due.
+        let mut waiting: Vec<i16> = Vec::with_capacity(8192);
+        let (mut waiting_us, mut next_us) = (0u64, 0u64);
         Box::new(move |pcm: &[i16], capture_us: u64| {
             let Some(to) = unpack(peer.load(Ordering::Relaxed)) else { return };
-            for (i, part) in pcm.chunks(AUDIO_FRAMES * 2).enumerate() {
-                seq = seq.wrapping_add(1);
-                plain[0..4].copy_from_slice(&seq.to_le_bytes());
-                plain[4..6].copy_from_slice(&((part.len() / 2) as u16).to_le_bytes());
-                plain[6] = 2; plain[7] = 0;
-                plain[8..16].copy_from_slice(&(capture_us + (i * AUDIO_FRAMES) as u64 * 1_000_000 / 48_000).to_le_bytes());
-                for (j, sample) in part.iter().enumerate() { plain[AUDIO_HDR + j * 2..AUDIO_HDR + j * 2 + 2].copy_from_slice(&sample.to_le_bytes()); }
-                let len = sealer.seal(T_AUDIO, &plain[..AUDIO_HDR + part.len() * 2], &mut dgram);
-                let _ = sock.send_to(&dgram[..len], to);
+            let t0 = mono_us();
+            let (mut count, mut bytes) = (0u64, 0u64);
+            if let Some(encoder) = encoder.as_mut() {
+                // Not what was due next (a pause, a stall): what waits belongs to another moment. Start afresh.
+                if capture_us.abs_diff(next_us) > 5_000 { waiting.clear(); encoder.reset(); }
+                if waiting.is_empty() { waiting_us = capture_us; }
+                waiting.extend_from_slice(pcm);
+                next_us = capture_us + (pcm.len() / 2) as u64 * 1_000_000 / 48_000;
+                while waiting.len() >= OPUS_FRAMES * 2 {
+                    let n = encoder.encode(&waiting[..OPUS_FRAMES * 2], &mut plain[AUDIO_HDR..]);
+                    if n > 0 {
+                        let len = seal(&mut sealer, &mut seq, &mut plain, OPUS_FRAMES, AUDIO_OPUS, waiting_us, n, &mut dgram);
+                        let _ = sock.send_to(&dgram[..len], to);
+                        count += 1; bytes += len as u64;
+                    }
+                    waiting.drain(..OPUS_FRAMES * 2);
+                    waiting_us += OPUS_FRAMES as u64 * 1_000_000 / 48_000;
+                }
+            } else {
+                for (i, part) in pcm.chunks(AUDIO_FRAMES * 2).enumerate() {
+                    for (j, sample) in part.iter().enumerate() { plain[AUDIO_HDR + j * 2..AUDIO_HDR + j * 2 + 2].copy_from_slice(&sample.to_le_bytes()); }
+                    let len = seal(&mut sealer, &mut seq, &mut plain, part.len() / 2, AUDIO_PCM, capture_us + (i * AUDIO_FRAMES) as u64 * 1_000_000 / 48_000, part.len() * 2, &mut dgram);
+                    let _ = sock.send_to(&dgram[..len], to);
+                    count += 1; bytes += len as u64;
+                }
             }
+            sent.sound.fetch_add(count, Ordering::Relaxed);
+            sent.sound_bytes.fetch_add(bytes, Ordering::Relaxed);
+            sent.sound_us.fetch_add(mono_us() - t0, Ordering::Relaxed);
+            sent.sound_blocks.fetch_add(1, Ordering::Relaxed);
         })
     }
 
@@ -97,6 +134,11 @@ mod mac {
 
     pub fn run() {
         let yes = |ok: bool| if ok { "allowed" } else { "not allowed" };
+        if flag("--tap-test") {
+            // Measurement aid: what the Core Audio tap delivers, 480 frames at a time unless told otherwise.
+            eprintln!("{}", glue::tap_test(4, arg("--tap-test", "480").parse().unwrap_or(480)));
+            return;
+        }
         if flag("--ask") {
             // Makes macOS show its permission dialogs and list this program in System Settings.
             glue::request_access();
@@ -124,7 +166,7 @@ mod mac {
         if service { let _ = std::fs::remove_file(&waiting); }
         let key = load_key(&arg("--key", &default_key_path())).unwrap_or_else(|e| { log!("{e}"); std::process::exit(2) });
         let (w, h) = parse_size(&arg("--size", "1280x832"));
-        let default = Params { width: w as u16, height: h as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: false };
+        let default = Params { width: w as u16, height: h as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: false, opus: false };
         let show_stats = flag("--stats");
         let bind = arg("--bind", "0.0.0.0:47810");
         let sock = match UdpSocket::bind(&bind) {
@@ -198,7 +240,9 @@ mod mac {
                                 height: u16::from_le_bytes(ctl[18..20].try_into().unwrap()),
                                 fps: u16::from_le_bytes(ctl[20..22].try_into().unwrap()),
                                 kbps: u32::from_le_bytes(ctl[22..26].try_into().unwrap()),
+                                // One more byte of flags: 1 = send the sound too, 2 = Opus is understood.
                                 audio: o.len >= 27 && ctl[26] & 1 != 0,
+                                opus: o.len >= 27 && ctl[26] & 2 != 0,
                             }
                         } else { default };
                         if fresh || current != Some(from) {
@@ -255,9 +299,12 @@ mod mac {
                 if let Some((c, _)) = capture.take() { c.stop(); log!("capture stopped"); }
                 if let Some(p) = want {
                     let sink = sender(sock.try_clone().expect("socket"), key, peer.clone(), sent.clone());
-                    let audio = p.audio.then(|| audio_sender(sock.try_clone().expect("socket"), key, peer.clone()));
+                    let audio = p.audio.then(|| audio_sender(sock.try_clone().expect("socket"), key, peer.clone(), sent.clone(), p.opus));
                     match Capture::start(p.width as i32, p.height as i32, p.fps as i32, p.kbps as i32, sink, audio) {
-                        Ok(c) => { capture = Some((c, p)); st_at = now; seen = [0, 0, 0, sent.frames.load(Ordering::Relaxed), sent.bytes.load(Ordering::Relaxed), sent.send_us.load(Ordering::Relaxed)]; }
+                        Ok(c) => {
+                            if p.audio { log!("sound from the {}, {}", c.sound_source(), if p.opus && glue::OPUS { "as Opus" } else { "uncompressed" }); }
+                            capture = Some((c, p)); st_at = now; seen = [0, 0, 0, sent.frames.load(Ordering::Relaxed), sent.bytes.load(Ordering::Relaxed), sent.send_us.load(Ordering::Relaxed)];
+                        }
                         Err(e) => { log!("{e}"); want = None; current = None; peer.store(0, Ordering::Relaxed); }
                     }
                 }
@@ -274,7 +321,9 @@ mod mac {
                     }
                     let (blocks, frames, peak, skipped) = c.take_audio_stats();
                     if blocks + skipped > 0 {
-                        eprintln!("sound: {:.1} blocks/s of {} frames, loudest sample {peak} of 32767, {skipped} blocks in an unknown format", blocks as f64 / secs, if blocks > 0 { frames / blocks } else { 0 });
+                        let (count, bytes, us, calls) = (sent.sound.swap(0, Ordering::Relaxed), sent.sound_bytes.swap(0, Ordering::Relaxed), sent.sound_us.swap(0, Ordering::Relaxed), sent.sound_blocks.swap(0, Ordering::Relaxed));
+                        eprintln!("sound: {:.1} blocks/s of {} frames from the {}, loudest sample {peak} of 32767, {skipped} blocks in an unknown format; sent {:.0} datagrams/s, {:.0} kbps, {:.0} us of work per block",
+                            blocks as f64 / secs, if blocks > 0 { frames / blocks } else { 0 }, c.sound_source(), count as f64 / secs, bytes as f64 * 8.0 / 1000.0 / secs, us as f64 / calls.max(1) as f64);
                     }
                     seen = total;
                     st_at = now;

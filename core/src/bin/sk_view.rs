@@ -10,7 +10,7 @@ fn main() { linux::run() }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use sakusaku::glue_linux::{Audio, Decoder, Picture, Window};
+    use sakusaku::glue_linux::{Audio, Decoder, Picture, SoundDecoder, Window};
     use sakusaku::*;
     use std::collections::VecDeque;
     use std::net::UdpSocket;
@@ -96,7 +96,7 @@ mod linux {
         if !host.contains(':') { host.push_str(":47810"); }
         let (ww, wh) = parse_size(&arg("--window", "1024x666"));
         let (sw, sh) = parse_size(&arg("--size", "1280x832"));
-        let params = Params { width: sw as u16, height: sh as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: !flag("--no-audio") };
+        let params = Params { width: sw as u16, height: sh as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps"), audio: !flag("--no-audio"), opus: false };
         let show_stats = flag("--stats");
         let sock = UdpSocket::bind("0.0.0.0:0").expect("bind");
         sock.connect(&host).unwrap_or_else(|e| { eprintln!("{host}: {e}"); finish(2) });
@@ -108,12 +108,16 @@ mod linux {
         let mut lcg = mono_us();
         let refresh_hz: f64 = arg("--refresh", "60.001").parse().unwrap_or(60.0);
         // Sound is optional: without an output device the stream still shows.
-        let (mut st_sound, mut st_sound_age) = (0u64, 0u64);
+        let (mut st_sound, mut st_sound_age, mut st_sound_lost) = (0u64, 0u64, 0u64);
+        // The smallest and the largest captured->arrived time since the last report: their difference is the jitter.
+        let mut st_sound_span = (u64::MAX, 0u64);
         // The number of the last sound datagram played, and the capture time the one after it must carry.
         let (mut sound_seq, mut sound_next) = (0u32, 0u64);
         let mut audio = if params.audio {
-            Audio::open(arg("--audio-cushion", "10").parse().unwrap_or(10)).map_err(|e| eprintln!("{e}")).ok()
+            Audio::open(arg("--audio-cushion", "15").parse().unwrap_or(15)).map_err(|e| eprintln!("{e}")).ok()
         } else { None };
+        // Compressed sound is asked for when this build can decode it (--pcm: ask for it as it is).
+        let mut sound_decoder = if audio.is_some() && !flag("--pcm") { SoundDecoder::open() } else { None };
         let mut decoder = Decoder::open(arg("--decoder", "vaapi") == "vaapi").unwrap_or_else(|e| { eprintln!("{e}"); finish(1) });
 
         let mut sealer = Sealer::new(key, DIR_TO_SENDER);
@@ -143,21 +147,41 @@ mod linux {
             while let Ok(n) = sock.recv(&mut dgram) {
                 let Some(o) = open(&key, DIR_TO_VIEWER, &dgram[..n], &mut plain) else { continue };
                 if o.kind == T_AUDIO {
-                    // seq u32 | frames u16 | channels u8 | 0 | capture_us u64 | samples
-                    if let Some(a) = audio.as_mut() {
-                        let frames = if o.len >= AUDIO_HDR { u16::from_le_bytes([plain[4], plain[5]]) as usize } else { 0 };
-                        if frames > 0 && plain[6] == 2 && o.len == AUDIO_HDR + frames * 4 {
-                            let seq = u32::from_le_bytes(plain[0..4].try_into().unwrap());
-                            let captured = u64::from_le_bytes(plain[8..16].try_into().unwrap());
-                            // One that was overtaken on the way is left out. (A sender that started anew counts from 1 again.)
-                            let step = seq.wrapping_sub(sound_seq) as i32;
-                            if step <= 0 && step > -64 { continue; }
-                            a.push(&plain[AUDIO_HDR..o.len], step == 1 && captured.abs_diff(sound_next) < 2000);
-                            sound_seq = seq;
-                            sound_next = captured + frames as u64 * 1_000_000 / 48_000;
-                            st_sound += 1; st_sound_age += now_us().saturating_sub(captured);
+                    // seq u32 | frames u16 | channels u8 | codec u8 | capture_us u64 | samples or one Opus packet
+                    let Some(a) = audio.as_mut() else { continue };
+                    if o.len <= AUDIO_HDR || plain[6] != 2 { continue; }
+                    let frames = u16::from_le_bytes([plain[4], plain[5]]) as usize;
+                    let seq = u32::from_le_bytes(plain[0..4].try_into().unwrap());
+                    let captured = u64::from_le_bytes(plain[8..16].try_into().unwrap());
+                    let length = frames as u64 * 1_000_000 / 48_000;
+                    // One that was overtaken on the way is left out. (A sender that started anew counts from 1 again.)
+                    let step = seq.wrapping_sub(sound_seq) as i32;
+                    if frames == 0 || (step <= 0 && step > -64) { continue; }
+                    let mut follows = step == 1 && captured.abs_diff(sound_next) < 2000;
+                    match plain[7] {
+                        AUDIO_PCM if o.len == AUDIO_HDR + frames * 4 => a.push(&plain[AUDIO_HDR..o.len], follows),
+                        AUDIO_OPUS => {
+                            let Some(d) = sound_decoder.as_mut() else { continue };
+                            // Up to three packets lost on the way (their numbers and the times agree on it):
+                            // the decoder makes up what they held. Any other jump is a pause.
+                            let lost = (step - 1) as u64;
+                            if (1..=3).contains(&lost) && captured.abs_diff(sound_next + lost * length) < 2000 {
+                                for _ in 0..lost { if let Some(pcm) = d.conceal(frames) { a.push(pcm, true); } }
+                                st_sound_lost += lost;
+                                follows = true;
+                            } else if !follows {
+                                d.reset();
+                            }
+                            let Some(pcm) = d.decode(&plain[AUDIO_HDR..o.len]) else { continue };
+                            a.push(pcm, follows);
                         }
+                        _ => continue,
                     }
+                    sound_seq = seq;
+                    sound_next = captured + length;
+                    let age = now_us().saturating_sub(captured);
+                    st_sound += 1; st_sound_age += age;
+                    st_sound_span = (st_sound_span.0.min(age), st_sound_span.1.max(age));
                     continue;
                 }
                 let Some(len) = rx.take(&o, &plain) else { continue };
@@ -222,7 +246,7 @@ mod linux {
                 hello[18..20].copy_from_slice(&params.height.to_le_bytes());
                 hello[20..22].copy_from_slice(&params.fps.to_le_bytes());
                 hello[22..26].copy_from_slice(&params.kbps.to_le_bytes());
-                hello[26] = audio.is_some() as u8; // bit 0: send the sound too
+                hello[26] = audio.is_some() as u8 | (sound_decoder.is_some() as u8) << 1; // 1: send the sound too, 2: Opus is understood
                 let n = sealer.seal(T_HELLO, &hello, &mut out);
                 let _ = sock.send(&out[..n]);
                 last_hello = now;
@@ -235,8 +259,8 @@ mod linux {
                 }
                 if let Some(a) = audio.as_mut() {
                     let (n, queued, late, shortened, cushion) = a.take_stats();
-                    if n > 0 { eprintln!("sound: {:.0} datagrams/s, captured->arrived {:.2} ms (clock offset included), {queued:.1} ms queued on arrival, cushion {cushion} ms, {late} came late, queue shortened {shortened} times", n as f64 / 2.0, st_sound_age as f64 / st_sound.max(1) as f64 / 1000.0); }
-                    st_sound = 0; st_sound_age = 0;
+                    if n > 0 { eprintln!("sound: {:.0} datagrams/s, captured->arrived {:.2} ms (clock offset included), jitter {:.1} ms, {queued:.1} ms queued on arrival, cushion {cushion} ms, {late} came late, {st_sound_lost} lost, queue shortened {shortened} times", n as f64 / 2.0, st_sound_age as f64 / st_sound.max(1) as f64 / 1000.0, st_sound_span.1.saturating_sub(st_sound_span.0) as f64 / 1000.0); }
+                    st_sound = 0; st_sound_age = 0; st_sound_lost = 0; st_sound_span = (u64::MAX, 0);
                 }
                 if feedback {
                     let mut f = win.take_feedback();
@@ -264,6 +288,7 @@ mod linux {
             wait_readable2(sock.as_raw_fd(), win.fd(), wait_us.div_ceil(1000) as i32);
         }
         if let Some(a) = audio { a.close(); }
+        if let Some(d) = sound_decoder { d.close(); }
         win.close();
         finish(0)
     }

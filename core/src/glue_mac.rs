@@ -6,6 +6,8 @@
 //!   * No allocation per frame: one buffer is reused for the Annex B stream.
 //!   * Input state (held keys, buttons, click counting) is a value the caller owns, not globals.
 //! Round 3 (back from Blood): the statistics are counters that only grow.
+//! Sound: the system's output is read from a Core Audio tap (ScreenCaptureKit where there is none) and
+//! handed to the caller 10 ms at a time; an Opus encoder is here for the caller to compress it with.
 #![allow(non_upper_case_globals, non_snake_case, clippy::missing_safety_doc)]
 use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void};
@@ -204,8 +206,9 @@ struct State {
     output: Id,
     queue: *mut c_void,
     audio_queue: *mut c_void,
-    /// The sink, the 16-bit samples handed to it, and the floats as they came.
-    audio: Mutex<Option<(AudioSink, Vec<i16>, Vec<f32>)>>,
+    audio: Mutex<Option<Sound>>,
+    /// The Core Audio tap, when the sound comes from one. Set while starting, read while stopping.
+    tap: Option<Tap>,
     timeline: i32,
     want_idr: AtomicBool,
     stopped: AtomicBool,
@@ -272,10 +275,29 @@ extern "C" fn did_output(_this: Id, _cmd: Sel, _stream: Id, sample: CFRef, kind:
 /// 32-bit float sample to 16-bit.
 fn to_i16(x: f32) -> i16 { (x.clamp(-1.0, 1.0) * 32767.0) as i16 }
 
+/// What the sound passes through on its way out: the sink, the block as 16-bit samples (left and right
+/// alternating), the floats as ScreenCaptureKit delivered them, and how many frames of silence have
+/// gone out since the last sound.
+struct Sound { sink: AudioSink, pcm: Vec<i16>, raw: Vec<f32>, quiet: usize }
+
+/// The end of both sound sources: counts, leaves silence out, hands the rest to the sink.
+/// `a.pcm` holds the block; `capture_us` is when its first frame was played.
+fn sound_out(s: &State, a: &mut Sound, capture_us: u64) {
+    let frames = a.pcm.len() / 2;
+    let peak = a.pcm.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
+    s.audio_blocks.fetch_add(1, Ordering::Relaxed);
+    s.audio_frames.fetch_add(frames as u64, Ordering::Relaxed);
+    s.audio_peak.fetch_max(peak as u64, Ordering::Relaxed);
+    // Silence is not sent: while nothing plays, the sound costs no datagrams at all. The first 20 ms
+    // of a silence still go out, so that an encoder can finish what it holds of the sound before it.
+    if peak > 0 { a.quiet = 0; } else if a.quiet >= 960 { return; } else { a.quiet += frames; }
+    (a.sink)(&a.pcm, capture_us);
+}
+
 /// SCStreamOutput, audio: a block of the system's sound. Arrives on the audio queue.
 unsafe fn audio_output(s: &State, sample: CFRef) {
     let mut guard = s.audio.lock().unwrap();
-    let Some((sink, pcm, raw)) = guard.as_mut() else { return };
+    let Some(a) = guard.as_mut() else { return };
     let frames = CMSampleBufferGetNumSamples(sample);
     let format = CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
     let block = CMSampleBufferGetDataBuffer(sample);
@@ -288,28 +310,23 @@ unsafe fn audio_output(s: &State, sample: CFRef) {
         s.audio_skipped.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    raw.clear();
-    raw.resize(frames * channels, 0.0);
-    if CMBlockBufferCopyDataBytes(block, 0, frames * channels * 4, raw.as_mut_ptr() as *mut u8) != 0 { return; }
+    a.raw.clear();
+    a.raw.resize(frames * channels, 0.0);
+    if CMBlockBufferCopyDataBytes(block, 0, frames * channels * 4, a.raw.as_mut_ptr() as *mut u8) != 0 { return; }
     // Either one channel after the other (flag 32, the usual case) or the channels side by side.
     // Mono is copied to both sides; more than two channels keep the first two.
     let planar = format.flags & 32 != 0;
-    pcm.clear();
-    pcm.resize(frames * 2, 0);
+    a.pcm.clear();
+    a.pcm.resize(frames * 2, 0);
     for f in 0..frames {
-        let at = |channel: usize| if planar { raw[channel * frames + f] } else { raw[f * channels + channel] };
-        pcm[f * 2] = to_i16(at(0));
-        pcm[f * 2 + 1] = to_i16(at(if channels > 1 { 1 } else { 0 }));
+        let at = |channel: usize| if planar { a.raw[channel * frames + f] } else { a.raw[f * channels + channel] };
+        let (left, right) = (to_i16(at(0)), to_i16(at(if channels > 1 { 1 } else { 0 })));
+        a.pcm[f * 2] = left;
+        a.pcm[f * 2 + 1] = right;
     }
-    let peak = pcm.iter().map(|x| x.unsigned_abs()).max().unwrap_or(0);
-    s.audio_blocks.fetch_add(1, Ordering::Relaxed);
-    s.audio_frames.fetch_add(frames as u64, Ordering::Relaxed);
-    s.audio_peak.fetch_max(peak as u64, Ordering::Relaxed);
-    // Silence is not sent: while nothing plays, the sound costs no datagrams at all.
-    if peak == 0 { return; }
     let age = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample));
     let now = sk_now_us();
-    sink(pcm, if age > 0.0 && age < 1.0 { now - (age * 1e6) as u64 } else { now });
+    sound_out(s, a, if age > 0.0 && age < 1.0 { now - (age * 1e6) as u64 } else { now });
 }
 
 /// SCStreamDelegate: the system ended the capture.
@@ -428,7 +445,7 @@ impl Capture {
         let timeline = std::env::var("SK_VT_TL").ok().and_then(|v| v.parse().ok()).unwrap_or(fps * 8);
         let state = Box::into_raw(Box::new(State {
             session: null_mut(), stream: null_mut(), output: null_mut(), queue: null_mut(), audio_queue: null_mut(),
-            audio: Mutex::new(audio.map(|sink| (sink, Vec::with_capacity(4096), Vec::with_capacity(4096)))), timeline,
+            audio: Mutex::new(audio.map(|sink| Sound { sink, pcm: Vec::with_capacity(4096), raw: Vec::with_capacity(4096), quiet: 960 })), tap: None, timeline,
             want_idr: AtomicBool::new(false), stopped: AtomicBool::new(false),
             last_picture: Cell::new(null()), last_pts: Cell::new(0),
             sink: Mutex::new((sink, Vec::with_capacity(1 << 20))),
@@ -438,6 +455,7 @@ impl Capture {
         let s = &mut *state;
         let fail = |state: *mut State, content: Id, why: String| -> Result<Capture, String> {
             let s = Box::from_raw(state);
+            if let Some(tap) = s.tap.as_ref() { tap.stop(); }
             if !s.session.is_null() { VTCompressionSessionInvalidate(s.session); CFRelease(s.session); }
             if !s.stream.is_null() { objc_release(s.stream); }
             if !s.output.is_null() { objc_release(s.output); }
@@ -473,7 +491,15 @@ impl Capture {
         msg!((), config, c"setQueueDepth:", isize: 8);
         msg!((), config, c"setShowsCursor:", bool: true);
         msg!((), config, c"setScalesToFit:", bool: true);
+        // The sound comes from a Core Audio tap where there is one (less delay), else from this stream.
         let with_audio = s.audio.lock().unwrap().is_some();
+        if with_audio && !std::env::var("SK_NO_TAP").is_ok_and(|v| v == "1") {
+            match Tap::start(tap_io, state as *mut c_void, 480) {
+                Ok(tap) => s.tap = Some(tap),
+                Err(why) => eprintln!("sk: {why}: taking the sound from ScreenCaptureKit"),
+            }
+        }
+        let with_audio = with_audio && s.tap.is_none();
         if with_audio {
             msg!((), config, c"setCapturesAudio:", bool: true);
             msg!((), config, c"setSampleRate:", isize: 48000);
@@ -527,6 +553,12 @@ impl Capture {
         (s.audio_blocks.swap(0, Ordering::Relaxed), s.audio_frames.swap(0, Ordering::Relaxed), s.audio_peak.swap(0, Ordering::Relaxed), s.audio_skipped.swap(0, Ordering::Relaxed))
     }
 
+    /// Where the sound comes from.
+    pub fn sound_source(&self) -> &'static str {
+        let s = unsafe { &*self.state };
+        if s.tap.is_some() { "Core Audio tap" } else if !s.audio_queue.is_null() { "ScreenCaptureKit" } else { "nowhere" }
+    }
+
     /// True when the system ended the capture by itself.
     pub fn ended(&self) -> bool { unsafe { (*self.state).stopped.load(Ordering::Relaxed) } }
 
@@ -534,6 +566,7 @@ impl Capture {
         unsafe {
             let s = &*self.state;
             s.stopped.store(true, Ordering::Relaxed);
+            if let Some(tap) = s.tap.as_ref() { tap.stop(); }
             let stopped = Wait::new();
             let block = stopped.block(block_error as *const c_void);
             msg!((), s.stream, c"stopCaptureWithCompletionHandler:", *const Block: &block);
@@ -555,6 +588,247 @@ impl Capture {
             }
             drop(Box::from_raw(self.state));
         }
+    }
+}
+
+// ---- the system's sound from a Core Audio tap (macOS 14.2 and later) ----
+// ScreenCaptureKit hands the sound over 20 ms at a time and about 34 ms late. A tap on everything the
+// system plays is read like a sound card instead, a few milliseconds at a time. macOS asks for a
+// permission of its own for it (System Audio Recording Only); without it the tap delivers silence.
+
+#[repr(C)]
+struct Address { selector: u32, scope: u32, element: u32 }
+const fn fourcc(s: &[u8; 4]) -> u32 { ((s[0] as u32) << 24) | ((s[1] as u32) << 16) | ((s[2] as u32) << 8) | s[3] as u32 }
+const fn global(selector: &[u8; 4]) -> Address { Address { selector: fourcc(selector), scope: fourcc(b"glob"), element: 0 } }
+/// AudioTimeStamp, as far as it is read (and only ever through a pointer).
+#[repr(C)]
+struct AudioTimeStamp { sample_time: f64, host_time: u64 }
+#[repr(C)]
+struct AudioBuffer { channels: u32, bytes: u32, data: *const c_void }
+#[repr(C)]
+struct AudioBufferList { count: u32, buffers: [AudioBuffer; 1] }
+type IoProc = extern "C" fn(u32, *const AudioTimeStamp, *const AudioBufferList, *const AudioTimeStamp, *mut AudioBufferList, *const AudioTimeStamp, *mut c_void) -> i32;
+
+extern "C" {
+    fn AudioHardwareCreateAggregateDevice(description: CFRef, device: *mut u32) -> i32;
+    fn AudioHardwareDestroyAggregateDevice(device: u32) -> i32;
+    fn AudioDeviceCreateIOProcID(device: u32, io: IoProc, client: *mut c_void, id: *mut *mut c_void) -> i32;
+    fn AudioDeviceDestroyIOProcID(device: u32, id: *mut c_void) -> i32;
+    fn AudioDeviceStart(device: u32, id: *mut c_void) -> i32;
+    fn AudioDeviceStop(device: u32, id: *mut c_void) -> i32;
+    fn AudioObjectGetPropertyData(object: u32, address: *const Address, qualifier_size: u32, qualifier: *const c_void, size: *mut u32, data: *mut c_void) -> i32;
+    fn AudioObjectSetPropertyData(object: u32, address: *const Address, qualifier_size: u32, qualifier: *const c_void, size: u32, data: *const c_void) -> i32;
+    fn AudioConvertHostTimeToNanos(host: u64) -> u64;
+    fn AudioGetCurrentHostTime() -> u64;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+/// RTLD_DEFAULT: look a symbol up in everything that is loaded.
+const EVERYWHERE: *mut c_void = -2isize as *mut c_void;
+
+unsafe fn ns(text: &std::ffi::CStr) -> Id { msg!(Id, objc_getClass(c"NSString".as_ptr()), c"stringWithUTF8String:", *const c_char: text.as_ptr()) }
+unsafe fn ns_flag(on: bool) -> Id { msg!(Id, objc_getClass(c"NSNumber".as_ptr()), c"numberWithBool:", bool: on) }
+unsafe fn put(dictionary: Id, key: &std::ffi::CStr, value: Id) { msg!((), dictionary, c"setObject:forKey:", Id: value, Id: ns(key)) }
+
+/// A running tap: the tap itself, the device it is read through, and the registered callback.
+struct Tap { tap: u32, device: u32, io: *mut c_void, frames: u32 }
+
+impl Tap {
+    /// Taps everything the system plays, as stereo, and starts calling `io` with it, `frames` frames at a time.
+    unsafe fn start(io: IoProc, client: *mut c_void, frames: u32) -> Result<Tap, String> {
+        // Looked up by name: they are missing before macOS 14.2.
+        let create = dlsym(EVERYWHERE, c"AudioHardwareCreateProcessTap".as_ptr());
+        let destroy = dlsym(EVERYWHERE, c"AudioHardwareDestroyProcessTap".as_ptr());
+        let class = objc_getClass(c"CATapDescription".as_ptr());
+        if create.is_null() || destroy.is_null() || class.is_null() { return Err("this macOS has no audio taps".into()); }
+        let create: unsafe extern "C" fn(Id, *mut u32) -> i32 = std::mem::transmute(create);
+        let destroy: unsafe extern "C" fn(u32) -> i32 = std::mem::transmute(destroy);
+        let pool = objc_autoreleasePoolPush();
+        let result = (|| {
+            let description = msg!(Id, msg!(Id, class, c"alloc"), c"initStereoGlobalTapButExcludeProcesses:", Id: msg!(Id, objc_getClass(c"NSArray".as_ptr()), c"array"));
+            if description.is_null() { return Err("no tap description".to_string()); }
+            msg!((), description, c"setName:", Id: ns(c"sakusaku"));
+            msg!((), description, c"setPrivate:", bool: true);
+            let mut tap = 0u32;
+            let status = create(description, &mut tap);
+            let uuid = msg!(Id, msg!(Id, description, c"UUID"), c"UUIDString");
+            objc_release(description);
+            if status != 0 { return Err(format!("the tap could not be created ({status})")); }
+            // What the tap delivers. Only 48 kHz floats are taken; for anything else the caller has ScreenCaptureKit.
+            let mut format: AudioFormat = std::mem::zeroed();
+            let mut size = std::mem::size_of::<AudioFormat>() as u32;
+            let status = AudioObjectGetPropertyData(tap, &global(b"tfmt"), 0, null(), &mut size, &mut format as *mut AudioFormat as *mut c_void);
+            if status != 0 || format.sample_rate != 48000.0 || format.format_id != 0x6C70636D || format.flags & 1 == 0 || format.bits != 32 {
+                destroy(tap);
+                return Err(format!("the tap delivers {} Hz, {} bits (status {status}), not 48000 Hz floats", format.sample_rate, format.bits));
+            }
+            // A device of this process alone that holds nothing but the tap: the tap is read through it.
+            let entry = msg!(Id, objc_getClass(c"NSMutableDictionary".as_ptr()), c"dictionary");
+            put(entry, c"uid", uuid);
+            put(entry, c"drift", ns_flag(false));
+            let device_description = msg!(Id, objc_getClass(c"NSMutableDictionary".as_ptr()), c"dictionary");
+            put(device_description, c"uid", msg!(Id, msg!(Id, objc_getClass(c"NSUUID".as_ptr()), c"UUID"), c"UUIDString"));
+            put(device_description, c"name", ns(c"sakusaku"));
+            put(device_description, c"private", ns_flag(true));
+            put(device_description, c"stacked", ns_flag(false));
+            put(device_description, c"tapautostart", ns_flag(true));
+            put(device_description, c"taps", msg!(Id, objc_getClass(c"NSArray".as_ptr()), c"arrayWithObject:", Id: entry));
+            let mut device = 0u32;
+            let status = AudioHardwareCreateAggregateDevice(device_description as CFRef, &mut device);
+            if status != 0 { destroy(tap); return Err(format!("the device for the tap could not be created ({status})")); }
+            let mut got = frames;
+            AudioObjectSetPropertyData(device, &global(b"fsiz"), 0, null(), 4, &frames as *const u32 as *const c_void);
+            let mut size = 4u32;
+            AudioObjectGetPropertyData(device, &global(b"fsiz"), 0, null(), &mut size, &mut got as *mut u32 as *mut c_void);
+            let mut id = null_mut();
+            let mut status = AudioDeviceCreateIOProcID(device, io, client, &mut id);
+            if status == 0 { status = AudioDeviceStart(device, id); }
+            if status != 0 {
+                if !id.is_null() { AudioDeviceDestroyIOProcID(device, id); }
+                AudioHardwareDestroyAggregateDevice(device);
+                destroy(tap);
+                return Err(format!("the tap did not start ({status})"));
+            }
+            Ok(Tap { tap, device, io: id, frames: got })
+        })();
+        objc_autoreleasePoolPop(pool);
+        result
+    }
+
+    /// Stops the callback (none runs after this) and removes the device and the tap.
+    unsafe fn stop(&self) {
+        AudioDeviceStop(self.device, self.io);
+        AudioDeviceDestroyIOProcID(self.device, self.io);
+        AudioHardwareDestroyAggregateDevice(self.device);
+        let destroy = dlsym(EVERYWHERE, c"AudioHardwareDestroyProcessTap".as_ptr());
+        if !destroy.is_null() {
+            let destroy: unsafe extern "C" fn(u32) -> i32 = std::mem::transmute(destroy);
+            destroy(self.tap);
+        }
+    }
+}
+
+/// How old the first sample of a callback's input is, in microseconds.
+unsafe fn input_age_us(input_time: *const AudioTimeStamp) -> u64 {
+    let (now, then) = (AudioGetCurrentHostTime(), (*input_time).host_time);
+    if then == 0 || then > now { 0 } else { AudioConvertHostTimeToNanos(now - then) / 1000 }
+}
+
+/// The tap's callback: 10 ms of what the system plays. Runs on Core Audio's own thread for the device.
+extern "C" fn tap_io(_device: u32, _now: *const AudioTimeStamp, input: *const AudioBufferList, input_time: *const AudioTimeStamp, _output: *mut AudioBufferList, _output_time: *const AudioTimeStamp, client: *mut c_void) -> i32 {
+    unsafe {
+        let s = &*(client as *const State);
+        let mut guard = s.audio.lock().unwrap();
+        let Some(a) = guard.as_mut() else { return 0 };
+        let count = (*input).count as usize;
+        let buffers = std::slice::from_raw_parts(std::ptr::addr_of!((*input).buffers) as *const AudioBuffer, count);
+        if count == 0 || buffers[0].data.is_null() { return 0; }
+        // Either one buffer with the channels side by side, or one buffer per channel.
+        let side_by_side = buffers[0].channels.max(1) as usize;
+        let frames = buffers[0].bytes as usize / 4 / side_by_side;
+        let left = std::slice::from_raw_parts(buffers[0].data as *const f32, frames * side_by_side);
+        let right = if side_by_side == 1 && count > 1 && !buffers[1].data.is_null() && buffers[1].bytes as usize >= frames * 4 {
+            Some(std::slice::from_raw_parts(buffers[1].data as *const f32, frames))
+        } else { None };
+        a.pcm.clear();
+        a.pcm.resize(frames * 2, 0);
+        for f in 0..frames {
+            a.pcm[f * 2] = to_i16(left[f * side_by_side]);
+            a.pcm[f * 2 + 1] = to_i16(match right { Some(right) => right[f], None => left[f * side_by_side + (side_by_side > 1) as usize] });
+        }
+        sound_out(s, a, sk_now_us().saturating_sub(input_age_us(input_time)));
+    }
+    0
+}
+
+// Measurement aid (sk-send --tap-test): what a tap delivers.
+static TAP_TEST: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+extern "C" fn tap_test_io(_device: u32, _now: *const AudioTimeStamp, input: *const AudioBufferList, input_time: *const AudioTimeStamp, _output: *mut AudioBufferList, _output_time: *const AudioTimeStamp, _client: *mut c_void) -> i32 {
+    unsafe {
+        let list = &*input;
+        if list.count == 0 || list.buffers[0].data.is_null() { return 0; }
+        let first = &list.buffers[0];
+        let samples = std::slice::from_raw_parts(first.data as *const f32, first.bytes as usize / 4);
+        let peak = samples.iter().fold(0f32, |m, x| m.max(x.abs()));
+        TAP_TEST[0].fetch_add(1, Ordering::Relaxed);
+        TAP_TEST[1].fetch_add((samples.len() / first.channels.max(1) as usize) as u64, Ordering::Relaxed);
+        TAP_TEST[2].fetch_max((peak * 32767.0) as u64, Ordering::Relaxed);
+        TAP_TEST[3].fetch_add(input_age_us(input_time), Ordering::Relaxed);
+        TAP_TEST[4].store(list.count as u64, Ordering::Relaxed);
+        TAP_TEST[5].store(first.channels as u64, Ordering::Relaxed);
+        if peak > 0.0 { TAP_TEST[6].fetch_add(1, Ordering::Relaxed); }
+    }
+    0
+}
+
+/// Taps the system's sound for `seconds` and says what arrived.
+pub fn tap_test(seconds: u64, frames: u32) -> String {
+    unsafe {
+        let tap = match Tap::start(tap_test_io, null_mut(), frames) { Ok(tap) => tap, Err(why) => return why };
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        tap.stop();
+        let v: Vec<u64> = TAP_TEST.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+        let calls = v[0].max(1);
+        format!("tap: {} frames per callback (asked {frames}, device says {}), {:.1} callbacks/s, {} buffers of {} channels, first sample {:.2} ms old, loudest {} of 32767, {} of {} callbacks with sound",
+            v[1] / calls, tap.frames, v[0] as f64 / seconds as f64, v[4], v[5], v[3] as f64 / calls as f64 / 1000.0, v[2], v[6], v[0])
+    }
+}
+
+// ---- Opus (libopus, linked in when the build finds it) ----
+
+/// True when this build can compress the sound.
+pub const OPUS: bool = cfg!(sk_opus);
+
+#[cfg(sk_opus)]
+extern "C" {
+    fn opus_encoder_create(rate: i32, channels: c_int, application: c_int, error: *mut c_int) -> *mut c_void;
+    fn opus_encoder_ctl(encoder: *mut c_void, request: c_int, ...) -> c_int;
+    fn opus_encode(encoder: *mut c_void, pcm: *const i16, frames: c_int, out: *mut u8, room: i32) -> i32;
+    fn opus_encoder_destroy(encoder: *mut c_void);
+}
+
+/// An Opus encoder for 48 kHz stereo.
+pub struct SoundEncoder { encoder: *mut c_void }
+unsafe impl Send for SoundEncoder {}
+
+impl SoundEncoder {
+    /// None when this build has no Opus.
+    pub fn new(kbps: i32) -> Option<SoundEncoder> {
+        #[cfg(sk_opus)]
+        unsafe {
+            // "Restricted low delay" (2051): the music coder alone, which looks 2.5 ms ahead instead of 6.5.
+            let mut error = 0;
+            let encoder = opus_encoder_create(48000, 2, 2051, &mut error);
+            if encoder.is_null() || error != 0 { return None; }
+            opus_encoder_ctl(encoder, 4002 /* bitrate */, kbps * 1000);
+            // Half the default effort: one 10 ms frame took about 250 us to encode instead of 320, and at this
+            // bitrate the effort is spent on details nobody hears.
+            opus_encoder_ctl(encoder, 4010 /* complexity */, 5);
+            Some(SoundEncoder { encoder })
+        }
+        #[cfg(not(sk_opus))]
+        { let _ = kbps; None }
+    }
+
+    /// Encodes one frame (`pcm` = left and right alternating, 480 of each for 10 ms) into `out`.
+    /// Returns the length of the packet, 0 when it failed.
+    pub fn encode(&mut self, pcm: &[i16], out: &mut [u8]) -> usize {
+        #[cfg(sk_opus)]
+        unsafe { return opus_encode(self.encoder, pcm.as_ptr(), (pcm.len() / 2) as c_int, out.as_mut_ptr(), out.len() as i32).max(0) as usize; }
+        #[cfg(not(sk_opus))]
+        { let _ = (pcm, out); 0 }
+    }
+
+    /// Forgets the sound so far: what comes next does not continue it.
+    pub fn reset(&mut self) {
+        #[cfg(sk_opus)]
+        unsafe { opus_encoder_ctl(self.encoder, 4028 /* reset state */); }
+    }
+}
+
+impl Drop for SoundEncoder {
+    fn drop(&mut self) {
+        #[cfg(sk_opus)]
+        unsafe { opus_encoder_destroy(self.encoder) }
     }
 }
 
