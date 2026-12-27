@@ -2,11 +2,13 @@
 # clang stand-in for the Blood compiler on a machine without clang (no sudo needed):
 # compile with zig's bundled clang, link with the system gcc.
 # zig cc refuses the bare `--` separator, LLVM-style triples and -march names, so adapt them.
+# Limit: Blood packages that ship C sources (pkg/ui, for one) are refused, because zig keeps its
+# builtin headers outside the directories Blood allows. Those need a real clang.
 args=(); compile=0
 for a in "$@"; do
   case "$a" in
     --) ;;
-    -c) compile=1; args+=("$a") ;;
+    -c|-E) compile=1; args+=("$a") ;;
     --target=*-unknown-linux-gnu) args+=(-target "$(echo "${a#--target=}" | sed 's/-unknown-linux-gnu/-linux-gnu/')") ;;
     *-unknown-linux-gnu) args+=("${a/-unknown-linux-gnu/-linux-gnu}") ;;
     -march=*) m="${a#-march=}"; args+=("-mcpu=${m//-/_}") ;;
