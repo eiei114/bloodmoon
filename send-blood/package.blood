@@ -1,0 +1,21 @@
+/// `sksend`: the sakusaku sender for macOS in Blood (screen capture, HEVC encode, keyboard and mouse
+/// injection, and the stream protocol). Round 2 of rewriting the sender: ported from
+/// core/src/glue_mac.rs and core/src/bin/sk_send.rs. Build with tools/build-send-blood.sh.
+Package {
+    name: "sksend"
+    version: "0.1.0"
+    entry: "sksend.main"
+    ffi: Ffi {
+        symbols: [
+            "sk_*", "sks_*", "objc_*", "sel_*", "class_*", "object_*", "dispatch_*",
+            "CF*", "kCF*", "CM*", "kCM*", "VT*", "kVT*", "CG*", "AXIsProcessTrusted", "SCStreamFrameInfoStatus",
+            "_NSConcreteStackBlock", "calloc", "free", "memcpy", "socket", "bind", "recvfrom", "sendto", "poll",
+            "gethostname", "clock_gettime_nsec_np", "@indirect",
+        ]
+        macos: Link {
+            libs: ["skcore"]
+            lib_dirs: ["vendor/lib"]
+            frameworks: ["ApplicationServices", "Foundation", "ScreenCaptureKit", "VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"]
+        }
+    }
+}

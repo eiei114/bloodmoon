@@ -50,21 +50,23 @@ pub fn random_u32() -> u32 {
 }
 
 /// One direction of a session: builds headers with a counter that never repeats.
-pub struct Sealer { key: [u8; 32], hdr: [u8; HDR], dir: u8, session: u32, counter: u64 }
+pub struct Sealer { key: [u8; 32], dir: u8, session: u32, counter: u64 }
 
 impl Sealer {
-    pub fn new(key: [u8; 32], dir: u8) -> Self { Sealer { key, hdr: [0u8; HDR], dir, session: random_u32(), counter: 0 } }
+    pub fn new(key: [u8; 32], dir: u8) -> Self { Sealer { key, dir, session: random_u32(), counter: 0 } }
 
     /// Writes header | ciphertext | tag into out and returns the datagram length.
     pub fn seal(&mut self, kind: u8, plain: &[u8], out: &mut [u8]) -> usize {
         self.counter += 1;
-        self.hdr[0] = kind; self.hdr[1] = self.dir;
-        self.hdr[4..8].copy_from_slice(&self.session.to_le_bytes());
-        self.hdr[8..16].copy_from_slice(&self.counter.to_le_bytes());
         let n = plain.len();
         assert!(out.len() >= HDR + n + TAG);
-        out[..HDR].copy_from_slice(&self.hdr);
-        unsafe { sk_seal(self.key.as_ptr(), self.hdr.as_ptr(), plain.as_ptr(), n, out.as_mut_ptr().add(HDR)) };
+        out[0] = kind; out[1] = self.dir; out[2] = 0; out[3] = 0;
+        out[4..8].copy_from_slice(&self.session.to_le_bytes());
+        out[8..16].copy_from_slice(&self.counter.to_le_bytes());
+        // The header is the nonce and the associated data, and it is read where it already is: the
+        // first 16 bytes of the datagram (back from the Blood sender, which has no rule against it).
+        let p = out.as_mut_ptr();
+        unsafe { sk_seal(self.key.as_ptr(), p, plain.as_ptr(), n, p.add(HDR)) };
         HDR + n + TAG
     }
 }

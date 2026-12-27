@@ -106,38 +106,6 @@ static void sk_encode(CVImageBufferRef pb, CMTime pts, uint64_t capture_us, int 
     if (props) CFRelease(props);
 }
 
-// Experiment knobs: encode on a thread of our own (SK_ENC_THREAD), task timer/throughput tier (SK_LATQOS), task role (SK_ROLE).
-#include <mach/mach.h>
-#include <mach/task_policy.h>
-#include <pthread/qos.h>
-static dispatch_semaphore_t g_enc_sem;
-static CVImageBufferRef g_enc_pb; static CMTime g_enc_pts; static uint64_t g_enc_cap;
-static void *sk_enc_thread(void *arg) {
-    (void)arg;
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    for (;;) {
-        dispatch_semaphore_wait(g_enc_sem, DISPATCH_TIME_FOREVER);
-        pthread_mutex_lock(&g_mu);
-        CVImageBufferRef pb = g_enc_pb; g_enc_pb = NULL; CMTime pts = g_enc_pts; uint64_t cap = g_enc_cap;
-        pthread_mutex_unlock(&g_mu);
-        if (!pb || atomic_load(&g_stopped)) { if (pb) CVBufferRelease(pb); continue; }
-        sk_encode(pb, pts, cap, atomic_exchange(&g_want_idr, 0));
-        CVBufferRelease(pb);
-    }
-    return NULL;
-}
-static void sk_policy(void) {
-    if (getenv("SK_LATQOS")) {
-        struct task_qos_policy q = { LATENCY_QOS_TIER_0, THROUGHPUT_QOS_TIER_0 };
-        fprintf(stderr, "sk: task latency/throughput tier 0 -> %d\n", task_policy_set(mach_task_self(), TASK_OVERRIDE_QOS_POLICY, (task_policy_t)&q, TASK_QOS_POLICY_COUNT));
-    }
-    if (getenv("SK_ROLE")) {
-        struct task_category_policy c = { TASK_FOREGROUND_APPLICATION };
-        fprintf(stderr, "sk: task role foreground -> %d\n", task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&c, TASK_CATEGORY_POLICY_COUNT));
-    }
-    if (getenv("SK_ENC_THREAD") && !g_enc_sem) { g_enc_sem = dispatch_semaphore_create(0); pthread_t t; pthread_create(&t, NULL, sk_enc_thread, NULL); }
-}
-
 @interface SkOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
 @implementation SkOutput
@@ -150,22 +118,12 @@ static void sk_policy(void) {
     if (!st || st.integerValue != SCFrameStatusComplete) return;
     CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
     if (!pb) return;
-    static int told;
-    if (!told && getenv("SK_CAP_TELL")) { told = 1; OSType f = CVPixelBufferGetPixelFormatType(pb); fprintf(stderr, "sk: captured %zux%zu format %c%c%c%c iosurface=%d\n", CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb), (char)(f >> 24), (char)(f >> 16), (char)(f >> 8), (char)f, CVPixelBufferGetIOSurface(pb) != NULL); }
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
     double age = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts));
     uint64_t now = sk_now_us();
     uint64_t capture_us = (age > 0 && age < 1.0) ? now - (uint64_t)(age * 1e6) : now;
     if (g_last_pb) CVBufferRelease(g_last_pb);
     g_last_pb = CVBufferRetain(pb);
-    if (g_enc_sem) {
-        pthread_mutex_lock(&g_mu);
-        if (g_enc_pb) CVBufferRelease(g_enc_pb);
-        g_enc_pb = CVBufferRetain(pb); g_enc_pts = pts; g_enc_cap = capture_us;
-        pthread_mutex_unlock(&g_mu);
-        dispatch_semaphore_signal(g_enc_sem);
-        return;
-    }
     sk_encode(pb, pts, capture_us, atomic_exchange(&g_want_idr, 0));
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -185,7 +143,6 @@ int sk_cap_running(void) { return g_stream != nil && !atomic_load(&g_stopped); }
 
 int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
     @autoreleasepool {
-        sk_policy();
         if (g_stream) return -5; // already running: stop first
         atomic_store(&g_stopped, 0); atomic_store(&g_want_idr, 0);
         atomic_store(&g_stat_n, 0); atomic_store(&g_stat_deliver_us, 0); atomic_store(&g_stat_encode_us, 0);
@@ -243,11 +200,6 @@ int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
             sk_set(kVTCompressionPropertyKey_DataRateLimits, limits);
             CFRelease(limits); CFRelease(nb); CFRelease(ns);
         }
-        if (getenv("SK_VT_COLOR")) {
-            sk_set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
-            sk_set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
-            sk_set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-        }
         VTCompressionSessionPrepareToEncodeFrames(g_vt);
 
         g_queue = dispatch_queue_create("sk.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
@@ -259,15 +211,13 @@ int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
         // arrive a hair early, and each suppressed frame shows up one display refresh late (the same
         // discipline Sunshine and OBS follow). SK_CAP_EXACT=1 restores the exact interval for comparison.
         cfg.minimumFrameInterval = getenv("SK_CAP_EXACT") ? CMTimeMake(1, fps) : CMTimeMake(9, fps * 10);
-        cfg.pixelFormat = getenv("SK_CAP_FULL") ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : (getenv("SK_CAP_BGRA") ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         cfg.queueDepth = 8;
-        if (getenv("SK_CAP_BEST")) cfg.captureResolution = SCCaptureResolutionBest;
-        if (getenv("SK_CAP_ASPECT")) cfg.preservesAspectRatio = YES;
         cfg.showsCursor = YES;
         cfg.scalesToFit = YES;
         g_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:g_out];
         NSError *e2 = nil;
-        if (![g_stream addStreamOutput:g_out type:SCStreamOutputTypeScreen sampleHandlerQueue:(getenv("SK_CAP_NILQ") ? nil : g_queue) error:&e2]) {
+        if (![g_stream addStreamOutput:g_out type:SCStreamOutputTypeScreen sampleHandlerQueue:g_queue error:&e2]) {
             fprintf(stderr, "sk: add output failed: %s\n", e2.localizedDescription.UTF8String);
             return -3;
         }

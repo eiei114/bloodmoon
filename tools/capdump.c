@@ -6,8 +6,7 @@
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/tmp/sk-capdump.h265";
     int secs = argc > 2 ? atoi(argv[2]) : 4;
-    int w = getenv("SK_W") ? atoi(getenv("SK_W")) : 1280, h = getenv("SK_H") ? atoi(getenv("SK_H")) : 832, fps = getenv("SK_FPS") ? atoi(getenv("SK_FPS")) : 60;
-    if (sk_cap_start(w, h, fps, 10000) != 0) return 1;
+    if (sk_cap_start(1280, 832, 60, 10000) != 0) return 1;
     FILE *f = fopen(path, "wb");
     static uint8_t buf[4 << 20];
     uint64_t t0 = sk_mono_us(), cap = 0, enc = 0, sum = 0, max = 0, bytes = 0;

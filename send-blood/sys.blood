@@ -1,0 +1,150 @@
+namespace sksend
+
+// Everything the sender calls outside Blood, and raw memory access. C pointers are u64 addresses.
+// Two things rely on the arm64 calling convention (this program is for Apple silicon):
+//   * a CMTime (24 bytes) passed by value is the address of a copy, so those parameters are u64;
+//   * a CGPoint passed by value is its two f64 in a row.
+
+pub extern service Sys {
+    // the shared C core
+    fn seal(key: u64, hdr: u64, plain: u64, n: u64, out: u64) = "sk_seal"
+    fn open(key: u64, hdr: u64, input: u64, n: u64, out: u64) -> i32 = "sk_open"
+    fn now_us() -> u64 = "sk_now_us"
+    fn mono_us() -> u64 = "sk_mono_us"
+    fn random(buf: u64, n: u64) -> i32 = "sk_random"
+    // libc
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, addr: u64, len: u32) -> i32 = "bind"
+    fn recvfrom(fd: i32, buf: u64, len: u64, flags: i32, addr: u64, addr_len: u64) -> i64 = "recvfrom"
+    fn sendto(fd: i32, buf: u64, len: u64, flags: i32, addr: u64, addr_len: u32) -> i64 = "sendto"
+    fn poll(fds: u64, count: u32, timeout_ms: i32) -> i32 = "poll"
+    fn gethostname(buf: u64, len: u64) -> i32 = "gethostname"
+    fn uptime_ns(clock: i32) -> u64 = "clock_gettime_nsec_np"
+    // Objective-C runtime
+    fn get_class(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn allocate_class(superclass: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair"
+    fn register_class(cls: u64) = "objc_registerClassPair"
+    fn add_method(cls: u64, sel: u64, imp: u64, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn get_protocol(name: std.ffi.CStr) -> u64 = "objc_getProtocol"
+    fn add_protocol(cls: u64, protocol: u64) -> u8 = "class_addProtocol"
+    fn create_instance(cls: u64, extra_bytes: u64) -> u64 = "class_createInstance"
+    fn indexed_ivars(obj: u64) -> u64 = "object_getIndexedIvars"
+    fn retain(obj: u64) -> u64 = "objc_retain"
+    fn release(obj: u64) = "objc_release"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    @c_symbol("objc_msgSend") fn msg_send() -> std.ffi.Ptr<u64>
+    @c_symbol("_NSConcreteStackBlock") fn stack_block() -> std.ffi.Ptr<u64>
+    // libdispatch
+    fn queue_create(label: std.ffi.CStr, attr: u64) -> u64 = "dispatch_queue_create"
+    fn queue_attr_qos(attr: u64, qos: u32, relative: i32) -> u64 = "dispatch_queue_attr_make_with_qos_class"
+    fn semaphore_create(value: i64) -> u64 = "dispatch_semaphore_create"
+    fn semaphore_wait(sem: u64, timeout: u64) -> i64 = "dispatch_semaphore_wait"
+    fn semaphore_signal(sem: u64) -> i64 = "dispatch_semaphore_signal"
+    fn dispatch_time(when: u64, delta_ns: i64) -> u64 = "dispatch_time"
+    fn after_f(when: u64, queue: u64, ctx: u64, work: u64) = "dispatch_after_f"
+    fn sync_f(queue: u64, ctx: u64, work: u64) = "dispatch_sync_f"
+    fn dispatch_release(object: u64) = "dispatch_release"
+    // CoreFoundation
+    fn cf_release(obj: u64) = "CFRelease"
+    fn cf_retain(obj: u64) -> u64 = "CFRetain"
+    fn number_create(alloc: u64, kind: i64, value: u64) -> u64 = "CFNumberCreate"
+    fn number_value(number: u64, kind: i64, out: u64) -> u8 = "CFNumberGetValue"
+    fn bool_value(boolean: u64) -> u8 = "CFBooleanGetValue"
+    fn dict_create(alloc: u64, keys: u64, values: u64, count: i64, key_cb: u64, value_cb: u64) -> u64 = "CFDictionaryCreate"
+    fn dict_get(dict: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+    fn array_count(array: u64) -> i64 = "CFArrayGetCount"
+    fn array_at(array: u64, index: i64) -> u64 = "CFArrayGetValueAtIndex"
+    @c_symbol("kCFBooleanTrue") fn cf_true() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFBooleanFalse") fn cf_false() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFTypeDictionaryKeyCallBacks") fn dict_key_cb() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFTypeDictionaryValueCallBacks") fn dict_value_cb() -> std.ffi.Ptr<u64>
+    // CoreMedia
+    fn sample_attachments(sample: u64, create: u8) -> u64 = "CMSampleBufferGetSampleAttachmentsArray"
+    fn sample_image(sample: u64) -> u64 = "CMSampleBufferGetImageBuffer"
+    fn sample_timing(sample: u64, index: i64, out: u64) -> i32 = "CMSampleBufferGetSampleTimingInfo"
+    fn sample_ready(sample: u64) -> u8 = "CMSampleBufferDataIsReady"
+    fn sample_data(sample: u64) -> u64 = "CMSampleBufferGetDataBuffer"
+    fn sample_format(sample: u64) -> u64 = "CMSampleBufferGetFormatDescription"
+    fn block_length(block: u64) -> u64 = "CMBlockBufferGetDataLength"
+    fn block_copy(block: u64, offset: u64, length: u64, dst: u64) -> i32 = "CMBlockBufferCopyDataBytes"
+    fn hevc_parameter_set(format: u64, index: u64, set: u64, size: u64, count: u64, nal_header: u64) -> i32 = "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex"
+    @c_symbol("kCMSampleAttachmentKey_NotSync") fn key_not_sync() -> std.ffi.Ptr<u64>
+    // VideoToolbox
+    fn vt_create(alloc: u64, width: i32, height: i32, codec: u32, spec: u64, source_attrs: u64, data_alloc: u64, output: u64, refcon: u64, session: u64) -> i32 = "VTCompressionSessionCreate"
+    fn vt_set(session: u64, key: u64, value: u64) -> i32 = "VTSessionSetProperty"
+    fn vt_prepare(session: u64) -> i32 = "VTCompressionSessionPrepareToEncodeFrames"
+    fn vt_encode(session: u64, image: u64, pts: u64, duration: u64, props: u64, source: u64, info: u64) -> i32 = "VTCompressionSessionEncodeFrame"
+    fn vt_complete(session: u64, until: u64) -> i32 = "VTCompressionSessionCompleteFrames"
+    fn vt_invalidate(session: u64) = "VTCompressionSessionInvalidate"
+    @c_symbol("kVTCompressionPropertyKey_RealTime") fn key_real_time() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTCompressionPropertyKey_AllowFrameReordering") fn key_reordering() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTCompressionPropertyKey_ProfileLevel") fn key_profile() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTCompressionPropertyKey_AverageBitRate") fn key_bitrate() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTCompressionPropertyKey_ExpectedFrameRate") fn key_frame_rate() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTCompressionPropertyKey_MaxKeyFrameInterval") fn key_keyframe_interval() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTProfileLevel_HEVC_Main_AutoLevel") fn hevc_main() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTEncodeFrameOptionKey_ForceKeyFrame") fn key_force_keyframe() -> std.ffi.Ptr<u64>
+    // ScreenCaptureKit
+    @c_symbol("SCStreamFrameInfoStatus") fn key_frame_status() -> std.ffi.Ptr<u64>
+    // CoreGraphics / ApplicationServices
+    fn input_trusted() -> u8 = "AXIsProcessTrusted"
+    fn main_display() -> u32 = "CGMainDisplayID"
+    fn display_mode(display: u32) -> u64 = "CGDisplayCopyDisplayMode"
+    fn mode_pixel_width(mode: u64) -> u64 = "CGDisplayModeGetPixelWidth"
+    fn mode_pixel_height(mode: u64) -> u64 = "CGDisplayModeGetPixelHeight"
+    fn mode_width(mode: u64) -> u64 = "CGDisplayModeGetWidth"
+    fn mode_height(mode: u64) -> u64 = "CGDisplayModeGetHeight"
+    fn mode_release(mode: u64) = "CGDisplayModeRelease"
+    fn key_event(source: u64, key: u16, down: u8) -> u64 = "CGEventCreateKeyboardEvent"
+    fn mouse_event(source: u64, kind: u32, x: f64, y: f64, button: u32) -> u64 = "CGEventCreateMouseEvent"
+    fn wheel_event(source: u64, units: u32, wheels: u32, wheel1: i32, wheel2: i32, wheel3: i32) -> u64 = "CGEventCreateScrollWheelEvent2"
+    fn event_set_field(event: u64, field: u32, value: i64) = "CGEventSetIntegerValueField"
+    fn event_set_flags(event: u64, flags: u64) = "CGEventSetFlags"
+    fn event_post(tap: u32, event: u64) = "CGEventPost"
+    // the addresses of this program's own callbacks
+    @c_symbol("sks_did_output") fn did_output_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, i64) -> ()>
+    @c_symbol("sks_did_stop") fn did_stop_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("sks_encoded") fn encoded_fn() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64) -> ()>
+    @c_symbol("sks_keyframe_from_last") fn keyframe_fn() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("sks_nothing") fn nothing_fn() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("sks_block_object_error") fn block_object_error_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("sks_block_error") fn block_error_fn() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+
+/// objc_msgSend in the argument shapes the capture setup needs, called through its address.
+pub extern service Msg {
+    @indirect fn get(fp: u64, obj: u64, sel: u64) -> u64
+    @indirect fn get2(fp: u64, obj: u64, sel: u64, a: u64, b: u64) -> u64
+    @indirect fn get3(fp: u64, obj: u64, sel: u64, a: u64, b: u64, c: u64) -> u64
+    @indirect fn set_u64(fp: u64, obj: u64, sel: u64, v: u64)
+    @indirect fn set_u32(fp: u64, obj: u64, sel: u64, v: u32)
+    @indirect fn set_bool(fp: u64, obj: u64, sel: u64, v: u8)
+    @indirect fn shareable_content(fp: u64, cls: u64, sel: u64, exclude_desktop: u8, on_screen_only: u8, block: u64)
+    @indirect fn add_output(fp: u64, stream: u64, sel: u64, output: u64, kind: i64, queue: u64, error: u64) -> u8
+}
+
+pub fn rd8(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
+pub fn wr8(a: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v) }
+pub fn rd32(a: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read() }
+pub fn wr32(a: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a).write(v) }
+pub fn rd64(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+pub fn wr64(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+
+/// Little-endian value of `bytes` bytes at any address (the wire format does not align its fields).
+pub fn get(a: u64, bytes: u64) -> u64 needs { std.Unsafe } {
+    let v: u64 = 0
+    for i in 0..bytes { v = v | (rd8(a + i).to_u64() << (i * 8)) }
+    v
+}
+
+pub fn put(a: u64, v: u64, bytes: u64) needs { std.Unsafe } {
+    for i in 0..bytes { wr8(a + i, ((v >> (i * 8)) & 0xff).to_u8()) }
+}
+
+/// later - earlier, or 0 when the clock went backwards in between (the wall clock can be stepped).
+pub fn since(later: u64, earlier: u64) -> u64 { if later > earlier { later - earlier } else { 0 } }

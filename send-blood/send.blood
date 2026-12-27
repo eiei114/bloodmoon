@@ -1,0 +1,267 @@
+namespace sksend
+
+// sk-send in Blood: waits for a viewer, then captures the Mac screen for it and applies its keyboard
+// and mouse input. Ported from core/src/bin/sk_send.rs. One thread sleeps on the socket (for ever while
+// no viewer is connected) and handles hello / keyframe requests / bye / ping / input; video goes out
+// on the encoder's thread (capture.blood).
+
+const T_HELLO: u8 = 2u8
+const T_IDR: u8 = 3u8
+const T_BYE: u8 = 4u8
+const T_PING: u8 = 5u8
+const T_PONG: u8 = 6u8
+const T_INPUT: u8 = 7u8
+const EVENT: u64 = 12
+
+priv fn arg(args: Vec<str>, name: str, default: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    default.clone()
+}
+
+priv fn hex_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    255
+}
+
+/// Reads a key file holding 64 hex characters into 32 bytes at `out`.
+priv fn load_key(path: str, out: u64) -> bool needs { std.sys.Fs, std.Unsafe } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let hex = text.trim()
+    if hex.len() != 64 { return false }
+    for i in 0..32 {
+        let hi = hex_val(hex.byte(i * 2))
+        let lo = hex_val(hex.byte(i * 2 + 1))
+        if hi > 15 || lo > 15 { return false }
+        wr8(out + i, (hi * 16 + lo).to_u8())
+    }
+    true
+}
+
+priv fn same(a: u64, text: [u8]) -> bool needs { std.Unsafe } {
+    for i in 0..text.len() { if rd8(a + i) != text[i] { return false } }
+    true
+}
+
+priv fn copy_text(a: u64, text: [u8]) needs { std.Unsafe } {
+    for i in 0..text.len() { wr8(a + i, text[i]) }
+}
+
+/// "a.b.c.d:port" of a sockaddr_in.
+priv fn show_addr(a: u64) -> str needs { std.Unsafe } {
+    "${rd8(a + 4)}.${rd8(a + 5)}.${rd8(a + 6)}.${rd8(a + 7)}:${rd8(a + 2).to_u64() * 256 + rd8(a + 3).to_u64()}"
+}
+
+priv fn tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
+priv fn ms(us: u64) -> str { if (us % 1000) / 10 < 10 { "${us / 1000}.0${(us % 1000) / 10}" } else { "${us / 1000}.${(us % 1000) / 10}" } }
+
+priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let home = std.os.env("HOME") ?? ""
+    let s = Sys.calloc(1, S_SIZE)
+    let key_path = arg(args, "--key", "$home/.config/sakusaku/key")
+    if !load_key(key_path, s + S_KEY) {
+        std.sys.Stdio.eprintln("$key_path: missing, or not 64 hex characters")
+        return 2u8
+    }
+    let port = std.num.parse_u64(arg(args, "--port", "47810")) ?? 47810
+    let default_fps = std.num.parse_u64(arg(args, "--fps", "60")) ?? 60
+    let default_kbps = std.num.parse_u64(arg(args, "--kbps", "10000")) ?? 10000
+    let timeline_factor = std.num.parse_u64(std.os.env("SK_VT_TL_FACTOR") ?? "8") ?? 8
+
+    // The socket, bound to every address. Nothing here blocks except poll.
+    let fd = Sys.socket(2, 2, 0)
+    let local = Sys.calloc(1, 16)
+    wr8(local, 16u8)
+    wr8(local + 1, 2u8)
+    wr8(local + 2, (port / 256).to_u8())
+    wr8(local + 3, (port % 256).to_u8())
+    if fd < 0 || Sys.bind(fd, local, 16u32) != 0 {
+        std.sys.Stdio.eprintln("could not bind UDP port $port")
+        return 2u8
+    }
+    wr32(s + S_FD, fd.to_u32())
+    wr64(s + S_BUF, Sys.calloc(1, BUF_SIZE))
+    wr64(s + S_PLAIN, Sys.calloc(1, VIDEO_HDR + CHUNK))
+    wr64(s + S_DGRAM, Sys.calloc(1, HDR + VIDEO_HDR + CHUNK + TAG))
+    let _ = Sys.random(s + S_SESSION, 4)
+    if Sys.input_trusted() == 0u8 {
+        std.sys.Stdio.eprintln("warning: no Accessibility permission, keyboard and mouse input will be ignored by macOS")
+    }
+
+    let poll = Sys.calloc(1, 8)
+    wr32(poll, fd.to_u32())
+    put(poll + 4, 1, 2)
+    let inbuf = Sys.calloc(1, 512)
+    let ctl = Sys.calloc(1, 512)
+    let out = Sys.calloc(1, 256)
+    let plain = Sys.calloc(1, 128)
+    let from = Sys.calloc(1, 16)
+    let from_len = Sys.calloc(1, 8)
+    let pong_session = Sys.calloc(1, 8)
+    let _ = Sys.random(pong_session, 4)
+    let pong_counter: u64 = 0
+    let input = Input.new()
+    // What the viewer asked for, and what is being captured (0 x 0 = nothing).
+    let want_w: u64 = 0
+    let want_h: u64 = 0
+    let want_fps: u64 = 0
+    let want_kbps: u64 = 0
+    let run_w: u64 = 0
+    let run_h: u64 = 0
+    let run_fps: u64 = 0
+    let run_kbps: u64 = 0
+    let session: u32 = 0u32
+    let counter: u64 = 0
+    let last_hello: u64 = 0
+    let last_input_seq: u32 = 0u32
+    let st_at: u64 = Sys.mono_us()
+    let st_frames: u64 = 0
+    let st_deliver: u64 = 0
+    let st_encode: u64 = 0
+    let st_send: u64 = 0
+    let st_bytes: u64 = 0
+    std.sys.Stdio.eprintln("sk-send ready")
+
+    while true {
+        // With no viewer there is nothing to time out: sleep until a datagram arrives.
+        let connected = rd64(s + S_PEER_SET) != 0
+        let _ = Sys.poll(poll, 1u32, if connected { 500 } else { -1 })
+        while true {
+            wr32(from_len, 16u32)
+            let got = Sys.recvfrom(fd, inbuf, 512, 0x80, from, from_len)
+            if got < 0 { break }
+            let n = got.to_u64()
+            // Check and decrypt: header 16 | ciphertext | tag 16, sent by a viewer (direction 1).
+            if n < HDR + TAG || rd8(inbuf + 1) != 1u8 || n - HDR - TAG > 480 { continue }
+            if Sys.open(s + S_KEY, inbuf, inbuf + HDR, n - HDR, ctl) != 0 { continue }
+            let kind = rd8(inbuf)
+            let o_session = rd32(inbuf + 4)
+            let o_counter = rd64(inbuf + 8)
+            let len = n - HDR - TAG
+            let has_peer = rd64(s + S_PEER_SET) != 0
+            if kind == T_PING {
+                if len != 24 || !same(ctl, b"SKPING__") { continue }
+                copy_text(plain, b"SKPONG__")
+                let _ = Sys.memcpy(plain + 8, ctl + 16, 8)
+                let mode = Sys.display_mode(Sys.main_display())
+                put(plain + 16, if mode != 0 { Sys.mode_pixel_width(mode) } else { 0 }, 2)
+                put(plain + 18, if mode != 0 { Sys.mode_pixel_height(mode) } else { 0 }, 2)
+                if mode != 0 { Sys.mode_release(mode) }
+                wr8(plain + 20, if has_peer { 1u8 } else { 0u8 })
+                // This machine's name, without the domain.
+                let name_len: u64 = 0
+                if Sys.gethostname(plain + 22, 64) == 0 {
+                    while name_len < 64 && rd8(plain + 22 + name_len) != 0u8 && rd8(plain + 22 + name_len) != '.' { name_len = name_len + 1 }
+                }
+                wr8(plain + 21, name_len.to_u8())
+                pong_counter = pong_counter + 1
+                wr32(out, T_PONG.to_u32())
+                wr32(out + 4, rd32(pong_session))
+                wr64(out + 8, pong_counter)
+                Sys.seal(s + S_KEY, out, plain, 22 + name_len, out + HDR)
+                let _ = Sys.sendto(fd, out, HDR + 22 + name_len + TAG, 0, from, 16u32)
+            } else if kind == T_HELLO {
+                if len < 16 || !same(ctl, b"SAKUSAKU") { continue }
+                let fresh = o_session != session || !has_peer
+                if !fresh && o_counter <= counter { continue }
+                let theirs = get(ctl + 8, 8)
+                let now = Sys.now_us()
+                if (if now > theirs { now - theirs } else { theirs - now }) > 5000000 { continue }
+                let same_addr = has_peer && rd64(s + S_PEER) == rd64(from)
+                if fresh || !same_addr {
+                    last_input_seq = 0u32
+                    capture_request_keyframe(s)
+                }
+                want_w = if len >= 26 { get(ctl + 16, 2) } else { 1280 }
+                want_h = if len >= 26 { get(ctl + 18, 2) } else { 832 }
+                want_fps = if len >= 26 { get(ctl + 20, 2) } else { default_fps }
+                want_kbps = if len >= 26 { get(ctl + 22, 4) } else { default_kbps }
+                if fresh || !same_addr { std.sys.Stdio.eprintln("viewer ${show_addr(from)} connected: ${want_w}x${want_h} $want_fps fps $want_kbps kbps") }
+                let _ = Sys.memcpy(s + S_PEER, from, 16)
+                wr64(s + S_PEER_SET, 1)
+                session = o_session
+                counter = o_counter
+                last_hello = Sys.mono_us()
+            } else if kind == T_IDR && o_session == session && o_counter > counter {
+                counter = o_counter
+                capture_request_keyframe(s)
+            } else if kind == T_BYE && o_session == session && o_counter > counter && has_peer {
+                counter = o_counter
+                std.sys.Stdio.eprintln("viewer left")
+                wr64(s + S_PEER_SET, 0)
+                want_w = 0
+                input.release_all()
+            } else if kind == T_INPUT && o_session == session && has_peer {
+                // Datagrams repeat recent events; apply only the ones not seen yet.
+                if len < 8 { continue }
+                let base = rd32(ctl)
+                let count = rd8(ctl + 4).to_u64()
+                if len < 8 + count * EVENT { continue }
+                for i in 0..count {
+                    let seq = base.wrapping_add(i.to_u32())
+                    if seq <= last_input_seq { continue }
+                    last_input_seq = seq
+                    input.apply(ctl + 8 + i * EVENT)
+                }
+            }
+        }
+        let now = Sys.mono_us()
+        let lost = rd64(s + S_PEER_SET) != 0 && now - last_hello > 3000000
+        let ended = run_w != 0 && rd64(s + S_STOPPED) != 0
+        if lost || ended {
+            std.sys.Stdio.eprintln(if lost { "viewer timed out" } else { "capture ended" })
+            wr64(s + S_PEER_SET, 0)
+            want_w = 0
+            input.release_all()
+        }
+
+        // Capture runs exactly while a viewer wants it.
+        if want_w == 0 { want_h = 0; want_fps = 0; want_kbps = 0 }
+        if run_w != want_w || run_h != want_h || run_fps != want_fps || run_kbps != want_kbps {
+            if run_w != 0 {
+                capture_stop(s)
+                run_w = 0
+                std.sys.Stdio.eprintln("capture stopped")
+            }
+            if want_w != 0 {
+                let failed = capture_start(s, want_w, want_h, want_fps, want_kbps, timeline_factor)
+                if failed == "" {
+                    run_w = want_w
+                    run_h = want_h
+                    run_fps = want_fps
+                    run_kbps = want_kbps
+                    st_at = now
+                } else {
+                    std.sys.Stdio.eprintln(failed)
+                    want_w = 0
+                    wr64(s + S_PEER_SET, 0)
+                }
+            }
+        }
+        if run_w != 0 && now - st_at > 5000000 {
+            // The encoder thread only ever adds to its counters; the differences are this interval.
+            let frames = rd64(s + S_FRAMES) - st_frames
+            if frames > 0 {
+                let tenth_s = (now - st_at) / 100000
+                std.sys.Stdio.eprintln("send: ${tenths(frames * 100 / tenth_s)} fps, ${(rd64(s + S_BYTES) - st_bytes) * 8 / (tenth_s * 100)} kbps, display->captured ${ms((rd64(s + S_DELIVER_US) - st_deliver) / frames)} ms, captured->encoded ${ms((rd64(s + S_ENCODE_US) - st_encode) / frames)} ms, encoded->sent ${ms((rd64(s + S_SEND_US) - st_send) / frames)} ms")
+            }
+            st_frames = rd64(s + S_FRAMES)
+            st_deliver = rd64(s + S_DELIVER_US)
+            st_encode = rd64(s + S_ENCODE_US)
+            st_send = rd64(s + S_SEND_US)
+            st_bytes = rd64(s + S_BYTES)
+            st_at = now
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, Sys } {
+        provide { Msg } { run() }
+    }
+}

@@ -5,6 +5,7 @@
 //!     The C version copied it into a queue and woke a second thread that polled for it.
 //!   * No allocation per frame: one buffer is reused for the Annex B stream.
 //!   * Input state (held keys, buttons, click counting) is a value the caller owns, not globals.
+//! Round 3 (back from Blood): the statistics are counters that only grow.
 #![allow(non_upper_case_globals, non_snake_case, clippy::missing_safety_doc)]
 use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void};
@@ -431,12 +432,11 @@ impl Capture {
         }
     }
 
-    /// Frames encoded since the last call, and the average milliseconds from display to capture and from capture to encoded.
-    pub fn take_stats(&self) -> (u64, f64, f64) {
+    /// Totals since the capture started: frames encoded, microseconds from display to capture, and from
+    /// capture to encoded. The encoder thread only ever adds to them; the caller works with differences.
+    pub fn totals(&self) -> (u64, u64, u64) {
         let s = unsafe { &*self.state };
-        let n = s.frames.swap(0, Ordering::Relaxed);
-        let (deliver, encode) = (s.deliver_us.swap(0, Ordering::Relaxed), s.encode_us.swap(0, Ordering::Relaxed));
-        if n == 0 { (0, 0.0, 0.0) } else { (n, deliver as f64 / 1000.0 / n as f64, encode as f64 / 1000.0 / n as f64) }
+        (s.frames.load(Ordering::Relaxed), s.deliver_us.load(Ordering::Relaxed), s.encode_us.load(Ordering::Relaxed))
     }
 
     /// True when the system ended the capture by itself.

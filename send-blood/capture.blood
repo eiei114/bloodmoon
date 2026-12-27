@@ -1,0 +1,387 @@
+namespace sksend
+
+// Screen capture (ScreenCaptureKit), HEVC encode (VideoToolbox) and the video send path.
+// Ported from core/src/glue_mac.rs and the frame sender in core/src/bin/sk_send.rs.
+//
+// Callbacks arrive on threads Blood did not start and carry only an address, so everything they
+// touch lives in one block of plain memory (the "stream block") at fixed offsets. The control
+// thread writes the viewer's address and the flags; the callbacks write the rest.
+
+pub const S_FD: u64 = 0            // i32 socket
+pub const S_PEER_SET: u64 = 8      // 1 while a viewer is connected
+pub const S_PEER: u64 = 16         // sockaddr_in of the viewer, 16 bytes
+pub const S_KEY: u64 = 32          // 32-byte key
+pub const S_SESSION: u64 = 64      // u32 session id of the video datagrams
+pub const S_COUNTER: u64 = 72      // datagram counter
+pub const S_FRAME_ID: u64 = 80
+pub const S_VT: u64 = 88           // VTCompressionSession
+pub const S_STREAM: u64 = 96       // SCStream
+pub const S_OUTPUT: u64 = 104      // the object ScreenCaptureKit delivers to
+pub const S_QUEUE: u64 = 112       // capture queue
+pub const S_TIMELINE: u64 = 120    // encoder timeline, ticks per second
+pub const S_WANT_KEY: u64 = 128    // 1 = make the next picture a keyframe
+pub const S_STOPPED: u64 = 136
+pub const S_LAST_PICTURE: u64 = 144 // newest picture, retained (capture queue only)
+pub const S_LAST_PTS: u64 = 152
+pub const S_BUF: u64 = 160         // address of the Annex B buffer
+pub const S_PLAIN: u64 = 168       // address of the plaintext buffer (28 + 1100 bytes)
+pub const S_DGRAM: u64 = 176       // address of the datagram buffer (1160 bytes)
+pub const S_FRAMES: u64 = 184      // counters, only ever increased by the encoder thread
+pub const S_DELIVER_US: u64 = 192
+pub const S_ENCODE_US: u64 = 200
+pub const S_SEND_US: u64 = 208
+pub const S_BYTES: u64 = 216
+pub const S_PTS: u64 = 224         // CMTime of the frame being submitted, 24 bytes (capture queue)
+pub const S_NO_TIME: u64 = 248     // an invalid CMTime, 24 zero bytes
+pub const S_PAIR: u64 = 272        // one key and one value for a one-entry dictionary (capture queue)
+pub const S_TIMING: u64 = 288      // CMSampleTimingInfo, 72 bytes (capture queue)
+pub const S_NUMBER: u64 = 360      // scratch for a number (capture queue)
+pub const S_SET: u64 = 368         // parameter set address, size, count (encoder thread)
+pub const S_SIZE: u64 = 400
+
+pub const BUF_SIZE: u64 = 4194304
+pub const HDR: u64 = 16
+pub const TAG: u64 = 16
+pub const VIDEO_HDR: u64 = 28
+pub const CHUNK: u64 = 1100
+
+/// Splits one frame into datagrams, encrypts and sends them. Runs on the encoder's thread.
+priv fn send_frame(s: u64, frame: u64, len: u64, capture_us: u64, keyframe: bool) needs { Sys, std.Unsafe } {
+    if rd64(s + S_PEER_SET) == 0 { return }
+    let t0 = Sys.mono_us()
+    let fd = rd32(s + S_FD).to_i32()
+    let plain = rd64(s + S_PLAIN)
+    let dgram = rd64(s + S_DGRAM)
+    let frame_id = rd32(s + S_FRAME_ID) + 1u32
+    wr32(s + S_FRAME_ID, frame_id)
+    let count = (len + CHUNK - 1) / CHUNK
+    let send_us = Sys.now_us()
+    let counter = rd64(s + S_COUNTER)
+    // What stays the same for every datagram of this frame.
+    wr32(plain, frame_id)
+    put(plain + 6, count, 2)
+    wr32(plain + 8, if keyframe { 1u32 } else { 0u32 })
+    put(plain + 12, capture_us, 8)
+    put(plain + 20, send_us, 8)
+    wr32(dgram, 1u32) // type 1 (video), direction 0 (to the viewer), two zero bytes
+    wr32(dgram + 4, rd32(s + S_SESSION))
+    for i in 0..count {
+        let from = i * CHUNK
+        let part = std.num.min(len - from, CHUNK)
+        put(plain + 4, i, 2)
+        let _ = Sys.memcpy(plain + VIDEO_HDR, frame + from, part)
+        counter = counter + 1
+        wr64(dgram + 8, counter)
+        // The header is the first 16 bytes of the datagram; the ciphertext and tag follow it.
+        Sys.seal(s + S_KEY, dgram, plain, VIDEO_HDR + part, dgram + HDR)
+        let _ = Sys.sendto(fd, dgram, HDR + VIDEO_HDR + part + TAG, 0, s + S_PEER, 16u32)
+    }
+    wr64(s + S_COUNTER, counter)
+    wr64(s + S_BYTES, rd64(s + S_BYTES) + len)
+    wr64(s + S_SEND_US, rd64(s + S_SEND_US) + (Sys.mono_us() - t0))
+}
+
+/// Hands one picture to the encoder. Capture queue only.
+priv fn encode(s: u64, picture: u64, capture_us: u64, force_key: bool) needs { Sys, std.Unsafe } {
+    let pts = rd64(s + S_LAST_PTS) + 1
+    wr64(s + S_LAST_PTS, pts)
+    wr64(s + S_PTS, pts)
+    wr32(s + S_PTS + 8, rd32(s + S_TIMELINE))
+    wr32(s + S_PTS + 12, 1u32)
+    let props: u64 = 0
+    if force_key {
+        wr64(s + S_PAIR, rd64(Sys.key_force_keyframe().raw()))
+        wr64(s + S_PAIR + 8, rd64(Sys.cf_true().raw()))
+        props = Sys.dict_create(0, s + S_PAIR, s + S_PAIR + 8, 1, Sys.dict_key_cb().raw(), Sys.dict_value_cb().raw())
+    }
+    // Travels with the frame through the encoder: when it was on the display and when it was submitted.
+    let tag = Sys.calloc(2, 8)
+    wr64(tag, capture_us)
+    wr64(tag + 8, Sys.now_us())
+    if Sys.vt_encode(rd64(s + S_VT), picture, s + S_PTS, s + S_NO_TIME, props, tag, 0) != 0 { Sys.free(tag) }
+    if props != 0 { Sys.cf_release(props) }
+}
+
+/// SCStreamOutput: a new picture of the screen.
+@c_fn("sks_did_output")
+pub fn did_output(this: u64, cmd: u64, stream: u64, sample: u64, kind: i64) {
+    provide { std.Unsafe, Sys } {
+        let s = rd64(Sys.indexed_ivars(this))
+        if s == 0 || kind != 0 || rd64(s + S_STOPPED) != 0 { return }
+        let info = Sys.sample_attachments(sample, 0u8)
+        if info == 0 || Sys.array_count(info) == 0 { return }
+        let status = Sys.dict_get(Sys.array_at(info, 0), rd64(Sys.key_frame_status().raw()))
+        wr64(s + S_NUMBER, 1)
+        // 0 = a complete new frame
+        if status == 0 || Sys.number_value(status, 4, s + S_NUMBER) == 0u8 || rd64(s + S_NUMBER) != 0 { return }
+        let picture = Sys.sample_image(sample)
+        if picture == 0 { return }
+        // The picture's timestamp is when it was on the display, on the uptime clock.
+        let now = Sys.now_us()
+        let capture_us = now
+        if Sys.sample_timing(sample, 0, s + S_TIMING) == 0 {
+            let value = rd64(s + S_TIMING + 24).to_f64()
+            let scale = rd32(s + S_TIMING + 32).to_f64()
+            if scale > 0.0 {
+                let age = Sys.uptime_ns(8).to_f64() / 1000000000.0 - value / scale
+                if age > 0.0 && age < 1.0 { capture_us = since(now, (age * 1000000.0).to_u64()) }
+            }
+        }
+        let old = rd64(s + S_LAST_PICTURE)
+        wr64(s + S_LAST_PICTURE, Sys.cf_retain(picture))
+        if old != 0 { Sys.cf_release(old) }
+        let force = rd64(s + S_WANT_KEY) != 0
+        if force { wr64(s + S_WANT_KEY, 0) }
+        encode(s, picture, capture_us, force)
+    }
+}
+
+/// SCStreamDelegate: the system ended the capture.
+@c_fn("sks_did_stop")
+pub fn did_stop(this: u64, cmd: u64, stream: u64, error: u64) {
+    provide { std.Unsafe, Sys } {
+        let s = rd64(Sys.indexed_ivars(this))
+        if s != 0 { wr64(s + S_STOPPED, 1) }
+    }
+}
+
+/// VideoToolbox: a frame is encoded. Runs on the encoder's thread, one frame at a time.
+@c_fn("sks_encoded")
+pub fn encoded(s: u64, tag: u64, status: i32, flags: u32, sample: u64) {
+    provide { std.Unsafe, Sys } {
+        let capture_us = rd64(tag)
+        let submitted_us = rd64(tag + 8)
+        Sys.free(tag)
+        if status != 0 || sample == 0 || Sys.sample_ready(sample) == 0u8 { return }
+        wr64(s + S_FRAMES, rd64(s + S_FRAMES) + 1)
+        wr64(s + S_DELIVER_US, rd64(s + S_DELIVER_US) + since(submitted_us, capture_us))
+        wr64(s + S_ENCODE_US, rd64(s + S_ENCODE_US) + since(Sys.now_us(), submitted_us))
+        let keyframe = true
+        let attachments = Sys.sample_attachments(sample, 0u8)
+        if attachments != 0 && Sys.array_count(attachments) > 0 {
+            let not_sync = Sys.dict_get(Sys.array_at(attachments, 0), rd64(Sys.key_not_sync().raw()))
+            if not_sync != 0 && Sys.bool_value(not_sync) != 0u8 { keyframe = false }
+        }
+        let buf = rd64(s + S_BUF)
+        let n: u64 = 0
+        if keyframe {
+            // The parameter sets travel in front of every keyframe.
+            let format = Sys.sample_format(sample)
+            wr64(s + S_SET + 16, 0)
+            let _ = Sys.hevc_parameter_set(format, 0, 0, 0, s + S_SET + 16, 0)
+            let count = rd64(s + S_SET + 16)
+            for i in 0..count {
+                if Sys.hevc_parameter_set(format, i, s + S_SET, s + S_SET + 8, 0, 0) != 0 { continue }
+                let size = rd64(s + S_SET + 8)
+                if n + 4 + size > 4096 { continue }
+                put(buf + n, 0x01000000, 4)
+                let _ = Sys.memcpy(buf + n + 4, rd64(s + S_SET), size)
+                n = n + 4 + size
+            }
+        }
+        let block = Sys.sample_data(sample)
+        let total = Sys.block_length(block)
+        if n + total > BUF_SIZE || Sys.block_copy(block, 0, total, buf + n) != 0 { return }
+        // Length-prefixed NAL units become Annex B start codes (the same four bytes, rewritten in place).
+        let at = buf + n
+        let end = at + total
+        while at + 4 <= end {
+            let len = (rd8(at).to_u64() << 24) | (rd8(at + 1).to_u64() << 16) | (rd8(at + 2).to_u64() << 8) | rd8(at + 3).to_u64()
+            put(at, 0x01000000, 4)
+            at = at + 4 + len
+        }
+        send_frame(s, buf, n + total, capture_us, keyframe)
+    }
+}
+
+/// Re-encodes the newest picture as a keyframe when no new picture came since the request (a still screen).
+@c_fn("sks_keyframe_from_last")
+pub fn keyframe_from_last(s: u64) {
+    provide { std.Unsafe, Sys } {
+        if rd64(s + S_STOPPED) != 0 || rd64(s + S_LAST_PICTURE) == 0 || rd64(s + S_WANT_KEY) == 0 { return }
+        wr64(s + S_WANT_KEY, 0)
+        encode(s, rd64(s + S_LAST_PICTURE), Sys.now_us(), true)
+    }
+}
+
+@c_fn("sks_nothing")
+pub fn nothing(ctx: u64) {}
+
+/// Completion handler shaped (object, error): keeps the object for the waiting thread.
+/// The block is 40 bytes: the usual 32, then the address of [semaphore, object, error].
+@c_fn("sks_block_object_error")
+pub fn block_object_error(block: u64, object: u64, error: u64) {
+    provide { std.Unsafe, Sys } {
+        let wait = rd64(block + 32)
+        if object != 0 { wr64(wait + 8, Sys.retain(object)) }
+        wr64(wait + 16, error)
+        let _ = Sys.semaphore_signal(rd64(wait))
+    }
+}
+
+/// Completion handler shaped (error).
+@c_fn("sks_block_error")
+pub fn block_error(block: u64, error: u64) {
+    provide { std.Unsafe, Sys } {
+        let wait = rd64(block + 32)
+        wr64(wait + 16, error)
+        let _ = Sys.semaphore_signal(rd64(wait))
+    }
+}
+
+/// Calls `start` with a block and waits until the block ran. Returns [object, error], or (0, 1) on a timeout.
+priv fn wait_block(invoke: u64, seconds: i64, start: |u64| -> ()) -> (u64, u64) needs { Sys, std.Unsafe } {
+    let wait = Sys.calloc(3, 8)
+    wr64(wait, Sys.semaphore_create(0))
+    let descriptor = Sys.calloc(2, 8)
+    wr64(descriptor + 8, 40)
+    let block = Sys.calloc(5, 8)
+    wr64(block, Sys.stack_block().raw())
+    wr64(block + 16, invoke)
+    wr64(block + 24, descriptor)
+    wr64(block + 32, wait)
+    start(block)
+    let ran = Sys.semaphore_wait(rd64(wait), Sys.dispatch_time(0, seconds * 1000000000)) == 0
+    let out: (u64, u64) = if ran { (rd64(wait + 8), rd64(wait + 16)) } else { (0u64, 1u64) }
+    // Whoever took the block copied it; a block that never ran may still be called, so that one is left alone.
+    if ran {
+        Sys.dispatch_release(rd64(wait))
+        Sys.free(wait)
+        Sys.free(block)
+        Sys.free(descriptor)
+    }
+    out
+}
+
+/// The class ScreenCaptureKit delivers to, registered once.
+priv fn output_class() -> u64 needs { Sys } {
+    let existing = Sys.get_class(c"SkScreenOutputBlood")
+    if existing != 0 { return existing }
+    let cls = Sys.allocate_class(Sys.get_class(c"NSObject"), c"SkScreenOutputBlood", 0)
+    let _ = Sys.add_method(cls, Sys.sel(c"stream:didOutputSampleBuffer:ofType:"), Sys.did_output_fn().raw(), c"v@:@^{opaqueCMSampleBuffer=}q")
+    let _ = Sys.add_method(cls, Sys.sel(c"stream:didStopWithError:"), Sys.did_stop_fn().raw(), c"v@:@@")
+    let output = Sys.get_protocol(c"SCStreamOutput")
+    if output != 0 { let _ = Sys.add_protocol(cls, output) }
+    let delegate = Sys.get_protocol(c"SCStreamDelegate")
+    if delegate != 0 { let _ = Sys.add_protocol(cls, delegate) }
+    Sys.register_class(cls)
+    cls
+}
+
+priv fn vt_number(s: u64, key: u64, value: u32) needs { Sys, std.Unsafe } {
+    wr64(s + S_NUMBER, value.to_u64())
+    let number = Sys.number_create(0, 9, s + S_NUMBER)
+    let _ = Sys.vt_set(rd64(s + S_VT), rd64(key), number)
+    Sys.cf_release(number)
+}
+
+/// Starts capturing the main display, scaled to width x height, and encoding it. Returns "" or what went wrong.
+pub fn capture_start(s: u64, width: u64, height: u64, fps: u64, kbps: u64, timeline_factor: u64) -> str needs { Sys, Msg, std.Unsafe } {
+    let send = Sys.msg_send().raw()
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    wr64(s + S_STOPPED, 0)
+    wr64(s + S_WANT_KEY, 0)
+    wr64(s + S_LAST_PTS, 0)
+
+    // The display to capture.
+    let cls = Sys.get_class(c"SCShareableContent")
+    let content_sel = Sys.sel(c"getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:")
+    let (content, _err) = wait_block(Sys.block_object_error_fn().raw(), 10) { block => Msg.shareable_content(send, cls, content_sel, 0u8, 1u8, block) }
+    if content == 0 { return "no display to capture (is screen recording allowed?)" }
+    defer Sys.release(content)
+    let display = Msg.get(send, Msg.get(send, content, Sys.sel(c"displays")), Sys.sel(c"firstObject"))
+    if display == 0 { return "no display to capture" }
+
+    // The encoder. Standard rate control on a timeline faster than the stream: the encoder paces
+    // itself to that timeline (steady-state encode time was 8.0 ms at 2x, 6.8 ms at 4x, 6.0 ms at 8x).
+    let timeline = fps * timeline_factor
+    wr32(s + S_TIMELINE, timeline.to_u32())
+    wr64(s + S_VT, 0)
+    let status = Sys.vt_create(0, width.to_i32(), height.to_i32(), 0x68766331u32, 0, 0, 0, Sys.encoded_fn().raw(), s, s + S_VT)
+    if status != 0 { return "the encoder could not be created" }
+    let vt = rd64(s + S_VT)
+    let _ = Sys.vt_set(vt, rd64(Sys.key_real_time().raw()), rd64(Sys.cf_true().raw()))
+    let _ = Sys.vt_set(vt, rd64(Sys.key_reordering().raw()), rd64(Sys.cf_false().raw()))
+    let _ = Sys.vt_set(vt, rd64(Sys.key_profile().raw()), rd64(Sys.hevc_main().raw()))
+    // Frames arrive slower than the timeline says, so the session bitrate is scaled to land on the requested one.
+    vt_number(s, Sys.key_bitrate().raw(), (kbps * 1000 * timeline_factor).to_u32())
+    vt_number(s, Sys.key_frame_rate().raw(), timeline.to_u32())
+    vt_number(s, Sys.key_keyframe_interval().raw(), 1000000u32)
+    let _ = Sys.vt_prepare(vt)
+
+    // The capture stream. The object it delivers to carries the stream block's address behind its fields.
+    let queue = Sys.queue_create(c"sk.capture", Sys.queue_attr_qos(0, 0x21u32, 0))
+    wr64(s + S_QUEUE, queue)
+    let output = Sys.create_instance(output_class(), 8)
+    wr64(Sys.indexed_ivars(output), s)
+    wr64(s + S_OUTPUT, output)
+    let filter = Msg.get2(send, Msg.get(send, Sys.get_class(c"SCContentFilter"), Sys.sel(c"alloc")), Sys.sel(c"initWithDisplay:excludingWindows:"), display, Msg.get(send, Sys.get_class(c"NSArray"), Sys.sel(c"array")))
+    let config = Msg.get(send, Msg.get(send, Sys.get_class(c"SCStreamConfiguration"), Sys.sel(c"alloc")), Sys.sel(c"init"))
+    Msg.set_u64(send, config, Sys.sel(c"setWidth:"), width)
+    Msg.set_u64(send, config, Sys.sel(c"setHeight:"), height)
+    // Slightly under the frame interval: at exactly 1/fps the window server suppresses pictures
+    // that arrive a hair early, and each suppressed picture shows up one display refresh late.
+    wr64(s + S_PTS, 9)
+    wr32(s + S_PTS + 8, (fps * 10).to_u32())
+    wr32(s + S_PTS + 12, 1u32)
+    Msg.set_u64(send, config, Sys.sel(c"setMinimumFrameInterval:"), s + S_PTS)
+    Msg.set_u32(send, config, Sys.sel(c"setPixelFormat:"), 0x34323076u32)
+    Msg.set_u64(send, config, Sys.sel(c"setQueueDepth:"), 8)
+    Msg.set_bool(send, config, Sys.sel(c"setShowsCursor:"), 1u8)
+    Msg.set_bool(send, config, Sys.sel(c"setScalesToFit:"), 1u8)
+    let stream = Msg.get3(send, Msg.get(send, Sys.get_class(c"SCStream"), Sys.sel(c"alloc")), Sys.sel(c"initWithFilter:configuration:delegate:"), filter, config, output)
+    Sys.release(filter)
+    Sys.release(config)
+    wr64(s + S_STREAM, stream)
+    wr64(s + S_NUMBER, 0)
+    if stream == 0 || Msg.add_output(send, stream, Sys.sel(c"addStreamOutput:type:sampleHandlerQueue:error:"), output, 0, queue, s + S_NUMBER) == 0u8 {
+        capture_release(s)
+        return "the capture stream refused its output"
+    }
+    let start_sel = Sys.sel(c"startCaptureWithCompletionHandler:")
+    let (_none, failed) = wait_block(Sys.block_error_fn().raw(), 10) { block => Msg.set_u64(send, stream, start_sel, block) }
+    if failed != 0 {
+        capture_release(s)
+        return "the capture did not start (is screen recording allowed?)"
+    }
+    ""
+}
+
+/// Frees what a capture holds. No callback may still be running.
+priv fn capture_release(s: u64) needs { Sys, std.Unsafe } {
+    let vt = rd64(s + S_VT)
+    if vt != 0 {
+        Sys.vt_invalidate(vt)
+        Sys.cf_release(vt)
+    }
+    if rd64(s + S_LAST_PICTURE) != 0 { Sys.cf_release(rd64(s + S_LAST_PICTURE)) }
+    if rd64(s + S_STREAM) != 0 { Sys.release(rd64(s + S_STREAM)) }
+    if rd64(s + S_OUTPUT) != 0 { Sys.release(rd64(s + S_OUTPUT)) }
+    if rd64(s + S_QUEUE) != 0 { Sys.dispatch_release(rd64(s + S_QUEUE)) }
+    wr64(s + S_VT, 0)
+    wr64(s + S_LAST_PICTURE, 0)
+    wr64(s + S_STREAM, 0)
+    wr64(s + S_OUTPUT, 0)
+    wr64(s + S_QUEUE, 0)
+}
+
+/// Asks for a keyframe: the next picture becomes one, or the newest picture is encoded again if the screen is still.
+pub fn capture_request_keyframe(s: u64) needs { Sys, std.Unsafe } {
+    if rd64(s + S_QUEUE) == 0 { return }
+    wr64(s + S_WANT_KEY, 1)
+    Sys.after_f(Sys.dispatch_time(0, 25000000), rd64(s + S_QUEUE), s, Sys.keyframe_fn().raw())
+}
+
+pub fn capture_stop(s: u64) needs { Sys, Msg, std.Unsafe } {
+    let send = Sys.msg_send().raw()
+    wr64(s + S_STOPPED, 1)
+    let stream = rd64(s + S_STREAM)
+    let stop_sel = Sys.sel(c"stopCaptureWithCompletionHandler:")
+    let _ = wait_block(Sys.block_error_fn().raw(), 3) { block => Msg.set_u64(send, stream, stop_sel, block) }
+    // Let a picture that is being handled finish, then the encoder: no callback runs after this.
+    Sys.sync_f(rd64(s + S_QUEUE), 0, Sys.nothing_fn().raw())
+    let _ = Sys.vt_complete(rd64(s + S_VT), s + S_NO_TIME)
+    Sys.sync_f(rd64(s + S_QUEUE), 0, Sys.nothing_fn().raw())
+    capture_release(s)
+}

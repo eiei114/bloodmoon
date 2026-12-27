@@ -2,6 +2,10 @@
 //! Round 1 of the sender rewrite. One thread sleeps on the socket (for ever while no viewer is connected)
 //! and handles hello / keyframe requests / bye / ping / input. Video never passes through it: each frame
 //! is split, encrypted and sent on the encoder's own thread, straight from the encoder's callback.
+//! Round 3, back from the Blood sender (send-blood/): the viewer's address is one atomic word instead
+//! of a lock, the parts of a datagram that do not change within a frame are written once per frame,
+//! statistics are differences of counters that only grow, and a subtraction that Blood's checked
+//! arithmetic caught going negative (a start time taken after "now") is gone.
 #[cfg(not(target_os = "macos"))]
 fn main() { eprintln!("sk-send runs on macOS"); }
 
@@ -15,30 +19,42 @@ mod mac {
     use std::net::{SocketAddr, UdpSocket};
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     #[derive(Default)]
     struct Sent { frames: AtomicU64, bytes: AtomicU64, send_us: AtomicU64 }
 
+    /// The viewer's address as one word (0 = none), so the encoder thread reads it without a lock.
+    fn pack(addr: Option<SocketAddr>) -> u64 {
+        match addr {
+            Some(SocketAddr::V4(a)) => (1 << 48) | ((u32::from(*a.ip()) as u64) << 16) | a.port() as u64,
+            _ => 0,
+        }
+    }
+    fn unpack(word: u64) -> Option<SocketAddr> {
+        if word == 0 { return None; }
+        Some(SocketAddr::from((std::net::Ipv4Addr::from((word >> 16) as u32), word as u16)))
+    }
+
     /// What runs on the encoder's thread for every frame: split, encrypt, send.
-    fn sender(sock: UdpSocket, key: [u8; 32], peer: Arc<Mutex<Option<SocketAddr>>>, sent: Arc<Sent>) -> Box<dyn FnMut(&Encoded) + Send> {
+    fn sender(sock: UdpSocket, key: [u8; 32], peer: Arc<AtomicU64>, sent: Arc<Sent>) -> Box<dyn FnMut(&Encoded) + Send> {
         let mut sealer = Sealer::new(key, DIR_TO_VIEWER);
         let mut plain = [0u8; VIDEO_HDR + CHUNK];
         let mut dgram = [0u8; MAX_DGRAM];
         let mut frame_id = 0u32;
         Box::new(move |f: &Encoded| {
-            let Some(to) = *peer.lock().unwrap() else { return };
+            let Some(to) = unpack(peer.load(Ordering::Relaxed)) else { return };
             let t0 = mono_us();
             frame_id = frame_id.wrapping_add(1);
             let cnt = f.data.len().div_ceil(CHUNK);
-            let send_us = now_us();
+            // What stays the same for every datagram of this frame.
+            plain[0..4].copy_from_slice(&frame_id.to_le_bytes());
+            plain[6..8].copy_from_slice(&(cnt as u16).to_le_bytes());
+            plain[8..12].copy_from_slice(&[f.keyframe as u8, 0, 0, 0]);
+            plain[12..20].copy_from_slice(&f.capture_us.to_le_bytes());
+            plain[20..28].copy_from_slice(&now_us().to_le_bytes());
             for (i, part) in f.data.chunks(CHUNK).enumerate() {
-                plain[0..4].copy_from_slice(&frame_id.to_le_bytes());
                 plain[4..6].copy_from_slice(&(i as u16).to_le_bytes());
-                plain[6..8].copy_from_slice(&(cnt as u16).to_le_bytes());
-                plain[8] = f.keyframe as u8; plain[9] = 0; plain[10] = 0; plain[11] = 0;
-                plain[12..20].copy_from_slice(&f.capture_us.to_le_bytes());
-                plain[20..28].copy_from_slice(&send_us.to_le_bytes());
                 plain[VIDEO_HDR..VIDEO_HDR + part.len()].copy_from_slice(part);
                 let len = sealer.seal(T_VIDEO, &plain[..VIDEO_HDR + part.len()], &mut dgram);
                 let _ = sock.send_to(&dgram[..len], to);
@@ -59,7 +75,9 @@ mod mac {
         if !glue::input_allowed() {
             eprintln!("warning: no Accessibility permission, keyboard and mouse input will be ignored by macOS");
         }
-        let peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        let peer = Arc::new(AtomicU64::new(0));
+        let mut current: Option<SocketAddr> = None;
+        let mut seen = [0u64; 6]; // the counters at the last statistics line
         let sent = Arc::new(Sent::default());
         let mut pong = Sealer::new(key, DIR_TO_VIEWER);
         let mut input = Input::default();
@@ -73,11 +91,9 @@ mod mac {
 
         loop {
             // With no viewer there is nothing to time out: sleep until a datagram arrives.
-            let connected = peer.lock().unwrap().is_some();
-            wait_readable(sock.as_raw_fd(), if connected { 500 } else { -1 });
+            wait_readable(sock.as_raw_fd(), if current.is_some() { 500 } else { -1 });
             while let Ok((n, from)) = sock.recv_from(&mut inbuf) {
                 let Some(o) = open(&key, DIR_TO_SENDER, &inbuf[..n], &mut ctl) else { continue };
-                let current = *peer.lock().unwrap();
                 match o.kind {
                     T_PING => {
                         if o.len != 24 || &ctl[..8] != PING_MAGIC { continue; }
@@ -114,7 +130,8 @@ mod mac {
                             last_input_seq = 0;
                             if let Some((c, _)) = &capture { c.request_keyframe(); }
                         }
-                        *peer.lock().unwrap() = Some(from);
+                        current = Some(from);
+                        peer.store(pack(current), Ordering::Relaxed);
                         session = o.session; counter = o.counter; last_hello = mono_us();
                         want = Some(asked);
                     }
@@ -125,7 +142,8 @@ mod mac {
                     T_BYE if o.session == session && o.counter > counter && current.is_some() => {
                         counter = o.counter;
                         eprintln!("viewer left");
-                        *peer.lock().unwrap() = None;
+                        current = None;
+                        peer.store(0, Ordering::Relaxed);
                         want = None;
                         input.release_all();
                     }
@@ -146,11 +164,12 @@ mod mac {
                 }
             }
             let now = mono_us();
-            let lost = peer.lock().unwrap().is_some() && now - last_hello > 3_000_000;
+            let lost = current.is_some() && now - last_hello > 3_000_000;
             let ended = capture.as_ref().is_some_and(|(c, _)| c.ended());
             if lost || ended {
                 eprintln!("{}", if lost { "viewer timed out" } else { "capture ended" });
-                *peer.lock().unwrap() = None;
+                current = None;
+                peer.store(0, Ordering::Relaxed);
                 want = None;
                 input.release_all();
             }
@@ -161,20 +180,22 @@ mod mac {
                 if let Some(p) = want {
                     let sink = sender(sock.try_clone().expect("socket"), key, peer.clone(), sent.clone());
                     match Capture::start(p.width as i32, p.height as i32, p.fps as i32, p.kbps as i32, sink) {
-                        Ok(c) => { capture = Some((c, p)); st_at = mono_us(); }
-                        Err(e) => { eprintln!("{e}"); want = None; *peer.lock().unwrap() = None; }
+                        Ok(c) => { capture = Some((c, p)); st_at = now; seen = [0, 0, 0, sent.frames.load(Ordering::Relaxed), sent.bytes.load(Ordering::Relaxed), sent.send_us.load(Ordering::Relaxed)]; }
+                        Err(e) => { eprintln!("{e}"); want = None; current = None; peer.store(0, Ordering::Relaxed); }
                     }
                 }
             }
             if let Some((c, _)) = &capture {
                 if now - st_at > 5_000_000 {
-                    let (n, deliver, encode) = c.take_stats();
-                    let (frames, bytes, send) = (sent.frames.swap(0, Ordering::Relaxed), sent.bytes.swap(0, Ordering::Relaxed), sent.send_us.swap(0, Ordering::Relaxed));
+                    let (n, deliver, encode) = c.totals();
+                    let total = [n, deliver, encode, sent.frames.load(Ordering::Relaxed), sent.bytes.load(Ordering::Relaxed), sent.send_us.load(Ordering::Relaxed)];
+                    let d: Vec<f64> = total.iter().zip(seen).map(|(t, s)| (t - s) as f64).collect();
                     let secs = (now - st_at) as f64 / 1e6;
-                    if n > 0 && frames > 0 {
+                    if d[0] > 0.0 && d[3] > 0.0 {
                         eprintln!("send: {:.1} fps, {:.0} kbps, display->captured {:.2} ms, captured->encoded {:.2} ms, encoded->sent {:.2} ms",
-                            frames as f64 / secs, bytes as f64 * 8.0 / 1000.0 / secs, deliver, encode, send as f64 / 1000.0 / frames as f64);
+                            d[3] / secs, d[4] * 8.0 / 1000.0 / secs, d[1] / 1000.0 / d[0], d[2] / 1000.0 / d[0], d[5] / 1000.0 / d[3]);
                     }
+                    seen = total;
                     st_at = now;
                 }
             }
