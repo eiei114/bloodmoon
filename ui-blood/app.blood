@@ -1,6 +1,7 @@
 namespace skui
 
-// sakusaku launcher: the PC list, the app list and the settings page, laid out like Moonlight.
+// sakusaku launcher, Blood + pkg/ui: the PC list, the app list and the settings page, laid out like Moonlight.
+// The rules live in model.blood; this file draws the state and carries out the effects the model asks for.
 // Starting a stream replaces this process with the viewer (sk-view); the viewer starts this
 // program again when the stream ends, so nothing of the launcher stays in memory while streaming.
 
@@ -10,171 +11,73 @@ pub extern service Core {
     fn mon_ping(slot: i32, host_port: [u8]) = "sk_mon_ping"
     fn mon_poll(mut out: [u8]) -> i32 = "sk_mon_poll"
     fn exec(path: [u8], args: [u8]) -> i32 = "sk_exec"
-    fn mono_us() -> u64 = "sk_mono_us"
     fn sleep_ms(ms: i32) = "sk_sleep_ms"
 }
 
-const SIZES: [str; 4] = ["1280x832", "1512x982", "1920x1248", "3024x1964"]
-const SIZE_W: [u64; 4] = [1280, 1512, 1920, 3024]
-const SIZE_H: [u64; 4] = [832, 982, 1248, 1964]
-const FPS: [str; 3] = ["30", "60", "120"]
-const RATES: [str; 4] = ["5000", "10000", "20000", "40000"]
-const RATE_LABELS: [str; 4] = ["5 Mbps", "10 Mbps", "20 Mbps", "40 Mbps"]
-const MODES: [str; 2] = ["Windowed", "Fullscreen"]
-const DECODERS: [str; 2] = ["Hardware", "Software"]
 const RECORD: u64 = 72
 
-pub struct Host {
-    name: str
-    addr: str
-    seen_us: u64 = 0
-    busy: bool = false
-}
-
-@derive(Copy, Eq) pub enum Page { Computers, Apps, Settings }
-
-pub struct State {
-    hosts: Vec<Host>
-    page: Page = .Computers
-    sel: u64 = 0
-    adding: bool = false
-    add_text: str = ""
-    deleting: bool = false
-    size_ix: u64 = 0
-    fps_ix: u64 = 1
-    rate_ix: u64 = 1
-    mode_ix: u64 = 0
-    decoder_ix: u64 = 0
-    now_us: u64 = 0
-    asked_us: u64 = 0
-    note: str = ""
+/// Where the launcher runs: not part of the rules, so it stays out of `State`.
+pub struct Shell {
     home: str
     self_path: str
 }
 
-pub enum Msg {
-    Refresh
-    Collect
-    OpenHost(u64)
-    Back
-    OpenSettings
-    ShowAdd
-    CancelAdd
-    AddText(str)
-    ConfirmAdd
-    AskDelete(u64)
-    ConfirmDelete
-    CancelDelete
-    Launch
-    SetSize(u64)
-    SetFps(u64)
-    SetRate(u64)
-    SetMode(u64)
-    SetDecoder(u64)
-}
-
-// ---- settings file: ~/.config/sakusaku/client.conf, one key=value per line ----
+// ---- effects ----
 
 priv fn conf_path(home: str) -> str { "$home/.config/sakusaku/client.conf" }
 
-priv fn index_or(text: str, limit: u64, fallback: u64) -> u64 {
-    let n = std.num.parse_u64(text) ?? fallback
-    if n < limit { n } else { fallback }
+priv fn save(s: State, sh: Shell) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all("${sh.home}/.config/sakusaku")? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.write_text(conf_path(sh.home), render_conf(s))? } catch { std.sys.IoError { .. } => () }
 }
 
-pub fn load(mut s: State) needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(conf_path(s.home)) ?? ""
-    for line in text.lines() {
-        let at = line.find("=") ?? line.len()
-        if at >= line.len() { continue }
-        let k = line[0..at]
-        let v = line[at + 1..line.len()]
-        if k == "host" {
-            let bar = v.find("|") ?? v.len()
-            if bar < v.len() { s.hosts.push(Host { name: v[0..bar].clone(), addr: v[bar + 1..v.len()].clone() }) }
-        } else if k == "size" { s.size_ix = index_or(v, 4, 0) }
-        else if k == "fps" { s.fps_ix = index_or(v, 3, 1) }
-        else if k == "rate" { s.rate_ix = index_or(v, 4, 1) }
-        else if k == "mode" { s.mode_ix = index_or(v, 2, 0) }
-        else if k == "decoder" { s.decoder_ix = index_or(v, 2, 0) }
+priv fn ping_all(s: State) needs { Core } {
+    for i in 0..s.hosts.len() {
+        if i < MAX_HOSTS { Core.mon_ping(i.to_i32(), s.hosts[i].addr) }
     }
 }
 
-pub fn save(s: State) needs { std.sys.Fs } {
-    let out = ""
-    for h in s.hosts { out.push("host=${h.name}|${h.addr}\n") }
-    out.push("size=${s.size_ix}\nfps=${s.fps_ix}\nrate=${s.rate_ix}\nmode=${s.mode_ix}\ndecoder=${s.decoder_ix}\n")
-    let _ = try { std.sys.Fs.make_dir_all("${s.home}/.config/sakusaku")? } catch { std.sys.IoError { .. } => () }
-    let _ = try { std.sys.write_text(conf_path(s.home), out)? } catch { std.sys.IoError { .. } => () }
-}
-
-// ---- host monitor ----
-
-// There is no background polling (an idle window should cost nothing): hosts are asked when the
-// window opens, on every page change and on Refresh, so an answer stays valid until the next ask.
-priv fn online(h: Host, asked_us: u64) -> bool { h.seen_us != 0 && h.seen_us + 1500000 >= asked_us }
-
-/// Reads the answers that have arrived and updates the hosts.
-pub fn collect(mut s: State) needs { Core } {
-    s.now_us = Core.mono_us()
+priv fn read_answers() -> Vec<Answer> needs { Core } {
     let buf: Vec<u8> = Vec.filled<u8>(RECORD * 16, 0u8)
     let n = Core.mon_poll(mut buf).to_u64()
+    let out: Vec<Answer> = Vec.new<Answer>()
     for i in 0..n {
         let at = i * RECORD
-        let slot = buf[at].to_u64()
-        if slot >= s.hosts.len() { continue }
-        s.hosts[slot].seen_us = s.now_us
-        s.hosts[slot].busy = buf[at + 1] != 0u8
-        let len = buf[at + 6].to_u64()
-        let name = std.text.from_utf8_slice(buf[at + 8..at + 8 + len]) ?? ""
-        // A PC added by address takes the name it reports; a name the user chose stays.
-        if name.len() > 0 && s.hosts[slot].name == s.hosts[slot].addr { s.hosts[slot].name = name }
+        let len = std.num.min(buf[at + 6].to_u64(), 64)
+        out.push(Answer { slot: buf[at].to_u64(), busy: buf[at + 1] != 0u8, name: std.text.from_utf8_slice(buf[at + 8..at + 8 + len]) ?? "" })
     }
+    out
 }
 
-/// Asks every host whether it is up. The answers are picked up by `collect` a moment later.
-pub fn ask(mut s: State) needs { Core } {
-    collect(mut s)
-    for i in 0..s.hosts.len() {
-        if i < 32 { Core.mon_ping(i.to_i32(), s.hosts[i].addr) }
+/// Replaces this process with the viewer. Returns only when that failed, with the reason.
+priv fn launch(s: State, sh: Shell) -> str needs { Core, std.sys.Env } {
+    let viewer = std.os.env("SAKUSAKU_VIEW") ?? "${sh.home}/Projects/sakusaku-stream/core/sk-view"
+    let argv = launch_args(s, sh.self_path)
+    if argv.len() == 0 { return "No PC selected" }
+    let packed = std.bytes.Bytes.with_capacity(512)
+    for a in argv {
+        packed.push_str(a)
+        packed.push_byte(0u8)
     }
-}
-
-// ---- starting a stream ----
-
-priv fn push_arg(mut out: std.bytes.Bytes, a: str) {
-    out.push_str(a)
-    out.push_byte(0u8)
-}
-
-pub fn launch(s: State) -> str needs { Core, std.sys.Env } {
-    if s.sel >= s.hosts.len() { return "No PC selected" }
-    let viewer = std.os.env("SAKUSAKU_VIEW") ?? "${s.home}/Projects/sakusaku-stream/core/sk-view"
-    let w = SIZE_W[s.size_ix]
-    let h = SIZE_H[s.size_ix]
-    let args = std.bytes.Bytes.with_capacity(512)
-    push_arg(mut args, "sk-view")
-    push_arg(mut args, "--host")
-    push_arg(mut args, s.hosts[s.sel].addr)
-    push_arg(mut args, "--title")
-    push_arg(mut args, "${s.hosts[s.sel].name} - sakusaku")
-    push_arg(mut args, "--size")
-    push_arg(mut args, SIZES[s.size_ix])
-    push_arg(mut args, "--window")
-    push_arg(mut args, "1024x${1024 * h / w}")
-    push_arg(mut args, "--fps")
-    push_arg(mut args, FPS[s.fps_ix])
-    push_arg(mut args, "--kbps")
-    push_arg(mut args, RATES[s.rate_ix])
-    push_arg(mut args, "--decoder")
-    push_arg(mut args, if s.decoder_ix == 0 { "vaapi" } else { "software" })
-    if s.mode_ix == 1 { push_arg(mut args, "--fullscreen") }
-    push_arg(mut args, "--return")
-    push_arg(mut args, s.self_path)
-    push_arg(mut args, "--return-arg")
-    push_arg(mut args, "${s.sel}")
-    let r = Core.exec(viewer, args.view_of())
+    let r = Core.exec(viewer, packed.view_of())
     "Could not start the viewer at $viewer (error ${r})"
+}
+
+priv fn handle(mut s: State, sh: Shell, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { Core, std.sys.Fs, std.sys.Env } {
+    let collect = msg is .Collect
+    let effects = update(mut s, move msg)
+    if collect && answers(mut s, read_answers()) { save(s, sh) }
+    for e in effects {
+        match e {
+            .Ask => {
+                ping_all(s)
+                cmds.after(std.time.millis(250), .Collect)
+            }
+            .Save => save(s, sh)
+            .Launch => { s.note = launch(s, sh) }
+        }
+    }
+    move cmds
 }
 
 // ---- drawing ----
@@ -208,10 +111,9 @@ priv fn bar_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
 priv fn top_bar(s: State, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(ink(0x424242u32)), pad: ui.Insets.xy(16.0, 10.0) })
     let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_MEDIUM), color: .Some(ink(0xffffffu32)) })
-    let name = if s.page is .Computers { "Computers" } else if s.page is .Settings { "Settings" } else if s.sel < s.hosts.len() { s.hosts[s.sel].name.clone() } else { "Apps" }
     v.row("bar", ui.Box { align: .Center, gap: 8.0, style: bar }) { mut v =>
         if !(s.page is .Computers) { bar_button(mut v, "back", "\u{2190}", .Back) }
-        v.text("title", name, title)
+        v.text("title", s.title(), title)
         v.space()
         if !(s.page is .Settings) { bar_button(mut v, "refresh", "Refresh", .Refresh) }
         if s.page is .Computers { bar_button(mut v, "add", "+ Add PC", .ShowAdd) }
@@ -240,16 +142,16 @@ priv fn computers(s: State, mut v: ui.View<Msg>) {
     let tile = tile_style(mut v)
     v.grid("pcs", ui.Box { gap: 12.0 }, [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]) { mut v =>
         for i in 0..s.hosts.len() {
-            let up = online(s.hosts[i], s.asked_us)
-            let state = if !up { "Offline" } else if s.hosts[i].busy { "Streaming" } else { "Online" }
-            let dot = v.style(ui.Style { bg: .Some(ink(if !up { 0x9e9e9eu32 } else if s.hosts[i].busy { 0xffb300u32 } else { 0x4caf50u32 })), corners: .Capsule })
+            let status = s.status(i)
+            let label = if status is .Offline { "Offline" } else if status is .Streaming { "Streaming" } else { "Online" }
+            let dot = v.style(ui.Style { bg: .Some(ink(if status is .Offline { 0x9e9e9eu32 } else if status is .Streaming { 0xffb300u32 } else { 0x4caf50u32 })), corners: .Capsule })
             v.col("pc${i}", ui.Box { align: .Center, gap: 8.0, style: tile }) { mut v =>
                 v.on_click(.OpenHost(i))
-                monitor(mut v, "icon", ink(if up { 0xffffffu32 } else { 0x8a8a8au32 }), 1.0)
+                monitor(mut v, "icon", ink(if status is .Offline { 0x8a8a8au32 } else { 0xffffffu32 }), 1.0)
                 v.text("name", s.hosts[i].name, name_st)
                 v.row("state", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                     v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
-                    v.text("text", state, muted)
+                    v.text("text", label, muted)
                 }
                 bar_button(mut v, "remove", "Remove", .AskDelete(i))
             }
@@ -262,7 +164,7 @@ priv fn apps(s: State, mut v: ui.View<Msg>) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(ink(0xb0b0b0u32)) })
     let tile = tile_style(mut v)
     let art = v.style(ui.Style { bg: .Some(ink(0x37474fu32)), radius: 8.0 })
-    let up = s.sel < s.hosts.len() && online(s.hosts[s.sel], s.asked_us)
+    let up = !(s.status(s.sel) is .Offline)
     v.grid("apps", ui.Box { gap: 12.0 }, [ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0), ui.GridTrack.Fr(1.0)]) { mut v =>
         v.col("desktop", ui.Box { align: .Center, gap: 10.0, style: tile }) { mut v =>
             v.on_click(.Launch)
@@ -302,6 +204,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(ink(0x303030u32)) })
     let body = v.style(ui.Style { pad: ui.Insets.all(20.0) })
     let muted = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(ink(0xd0d0d0u32)) })
+    // Escape goes back, as in the gpui version. (An open dialog hides shortcuts declared outside it,
+    // so its own Enter and Escape are declared inside its body.)
+    if !s.adding && !s.deleting && !(s.page is .Computers) { v.key(ui.KeyIn.Escape, ui.Mods {}, .Back) }
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
         v.col("page", ui.Box { h: .Fill }) { mut v =>
             top_bar(s, mut v)
@@ -314,6 +219,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         ui.kit.dialog(mut v, "add", s.adding, "Add PC", .Dark, .CancelAdd) { mut v =>
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmAdd)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelAdd)
             v.text("hint", "IP address or host name of the PC running sk-send", muted)
             v.field("addr", "Address", s.add_text, ui.FieldSpec {}, { move t => Msg.AddText(t) })
             v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
@@ -322,6 +229,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         ui.kit.dialog(mut v, "delete", s.deleting, "Remove PC", .Dark, .CancelDelete) { mut v =>
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmDelete)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelDelete)
             v.text("hint", if s.sel < s.hosts.len() { "Remove ${s.hosts[s.sel].name} from the list?" } else { "" }, muted)
             v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
                 ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, .Dark, .CancelDelete)
@@ -331,84 +240,56 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-// ---- updates ----
+// ---- the window ----
 
-priv fn refresh(mut s: State, mut cmds: ui.Cmds<Msg>) needs { Core } {
-    ask(mut s)
-    s.asked_us = s.now_us
-    cmds.after(std.time.millis(250), .Collect)
-}
-
-pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { Core, std.sys.Fs, std.sys.Env } {
-    match move msg {
-        .Refresh => { refresh(mut s, mut cmds) }
-        .Collect => { collect(mut s) }
-        .OpenHost(i) => { s.sel = i; s.page = .Apps; s.note = ""; refresh(mut s, mut cmds) }
-        .Back => { s.page = .Computers; refresh(mut s, mut cmds) }
-        .OpenSettings => { s.page = .Settings }
-        .ShowAdd => { s.adding = true; s.add_text = "" }
-        .CancelAdd => { s.adding = false }
-        .AddText(t) => { s.add_text = t }
-        .ConfirmAdd => {
-            let addr = s.add_text.trim()
-            if addr.len() > 0 && s.hosts.len() < 32 {
-                s.hosts.push(Host { name: addr.clone(), addr: addr.clone() })
-                save(s)
-                refresh(mut s, mut cmds)
+/// `ui.run` with one difference: how long an idle window sleeps between looks at the host
+/// (`wait_ms`; ui.run uses 16). Input still wakes it at once.
+priv fn run(move s: State, sh: Shell, wait_ms: u64) -> u8 needs { ui.WindowHost, Core, std.sys.Fs, std.sys.Env } {
+    let win = ui.Window.open(1024.0, 640.0, "sakusaku", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !win.is_open() { return 2u8 }
+    defer win.close()
+    let scene = ui.Scene.new<Msg>(1024.0, 640.0)
+    let (drv, pump) = ui.engine.RunDriver.begin(mut win, mut scene, wait_ms)
+    let done = false
+    defer { if !done { drv.abort(mut scene) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(s, mut scene.draft)
+                let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut win, mut scene, wait_ms)
+                drv = move next_d
+                pump = move next_p
             }
-            s.adding = false
-        }
-        .AskDelete(i) => { s.sel = i; s.deleting = true }
-        .CancelDelete => { s.deleting = false }
-        .ConfirmDelete => {
-            if s.sel < s.hosts.len() {
-                let _gone = try s.hosts.remove(s.sel)
-                save(s)
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut scene)
+                let sink_out = handle(mut s, sh, move msg, move sink)
+                ui.dispatch_commit(mut scene, move sink_out)
+                pump = .Draw
             }
-            s.deleting = false
-            s.sel = 0
         }
-        .Launch => { s.note = launch(s) }
-        .SetSize(i) => { s.size_ix = i; save(s) }
-        .SetFps(i) => { s.fps_ix = i; save(s) }
-        .SetRate(i) => { s.rate_ix = i; save(s) }
-        .SetMode(i) => { s.mode_ix = i; save(s) }
-        .SetDecoder(i) => { s.decoder_ix = i; save(s) }
     }
-    move cmds
+    done = true
+    0u8
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, Core } {
-        let args = std.os.args()
         let home = std.os.env("HOME") ?? ""
-        let self_path = std.os.env("SAKUSAKU_UI") ?? (std.sys.Process.self_path() ?? "")
-        let s = State { hosts: Vec.new<Host>(), home, self_path }
-        load(mut s)
-        // The viewer starts us again with "--back N": reopen the app list of PC N.
-        for i in 0..args.len() {
-            if args[i] == "--back" && i + 1 < args.len() {
-                s.sel = index_or(args[i + 1], std.num.max(s.hosts.len(), 1), 0)
-                if s.hosts.len() > 0 { s.page = .Apps }
-            }
-        }
+        let sh = Shell { home: home.clone(), self_path: std.os.env("SAKUSAKU_UI") ?? (std.sys.Process.self_path() ?? "") }
+        let s = State { hosts: Vec.new<Host>() }
+        parse_conf(std.sys.Fs.read_text(conf_path(home)) ?? "", mut s)
+        let launch_now = apply_args(mut s, std.os.args())
         if Core.mon_open("") != 0 { s.note = "Key file ~/.config/sakusaku/key is missing or invalid" }
-        // "--launch N" starts the stream of PC N at once, without showing the lists first.
-        for i in 0..args.len() {
-            if args[i] == "--launch" && i + 1 < args.len() && s.hosts.len() > 0 {
-                s.sel = index_or(args[i + 1], s.hosts.len(), 0)
-                s.page = .Apps
-                s.note = launch(s)
-            }
-        }
+        if launch_now { s.note = launch(s, sh) }
         // Ask the hosts before the window opens, so the first frame already shows who is up.
-        ask(mut s)
-        s.asked_us = s.now_us
+        let _ = update(mut s, .Refresh)
+        ping_all(s)
         Core.sleep_ms(150)
-        collect(mut s)
-        ui.run("sakusaku", 1024.0, 640.0, move s, draw, |mut st, move msg, move cmds| {
-            let out = update(mut st, move msg, move cmds)
-            move out
-        })
+        if answers(mut s, read_answers()) { save(s, sh) }
+        // Measured on Omarchy with the window idle: 16 ms costs 0.2% of a core, 100 ms 0.1%, 500 ms 0.0%.
+        // Clicks, keys and timers were as prompt at 500 ms as at 16.
+        let wait_ms = std.num.parse_u64(std.os.env("SAKUSAKU_WAIT_MS") ?? "500") ?? 500
+        run(move s, sh, wait_ms)
     }
 }

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["model", "app"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "abort"
+
+# Fast checks: the model crate has no dependencies, so `cargo test -p skui-model` rebuilds in about a second.
+[profile.dev]
+debug = 0

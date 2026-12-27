@@ -1,0 +1,106 @@
+namespace skui
+
+// The same six cases as ui-gpui/model (cargo test -p skui-model), so both ports are held to one spec.
+
+priv fn two_hosts() -> State {
+    let s = State { hosts: Vec.new<Host>() }
+    parse_conf("host=Mac (LAN)|192.168.0.16\nhost=10.0.0.9|10.0.0.9\nsize=2\nfps=9\n", mut s)
+    s
+}
+
+priv fn one(slot: u64, busy: bool, name: str) -> Vec<Answer> {
+    let v: Vec<Answer> = Vec.new<Answer>()
+    v.push(Answer { slot, busy, name: name.clone() })
+    v
+}
+
+test "conf round trip and bad values" {
+    let s = two_hosts()
+    assert s.hosts.len() == 2
+    // An out-of-range value falls back to the default.
+    assert s.size_ix == 2 && s.fps_ix == 1
+    let again = State { hosts: Vec.new<Host>() }
+    parse_conf(render_conf(s), mut again)
+    assert again.hosts.len() == 2 && again.hosts[0].name == "Mac (LAN)" && again.hosts[1].addr == "10.0.0.9"
+    assert again.size_ix == 2 && again.fps_ix == 1 && again.rate_ix == 1 && again.mode_ix == 0 && again.decoder_ix == 0
+}
+
+test "status survives a refresh until the answers arrive" {
+    let s = two_hosts()
+    let fx = update(mut s, .Refresh)
+    assert fx.len() == 1 && fx[0] == Effect.Ask
+    assert s.status(0) == Status.Offline
+    let _ = answers(mut s, one(0, false, "mac"))
+    assert s.status(0) == Status.Online && s.status(1) == Status.Offline
+    let _ = update(mut s, .Refresh)
+    // No flicker while waiting.
+    assert s.status(0) == Status.Online
+    let _ = answers(mut s, Vec.new<Answer>())
+    assert s.status(0) == Status.Offline
+}
+
+test "reported name replaces only an address" {
+    let s = two_hosts()
+    let _ = update(mut s, .Refresh)
+    let list: Vec<Answer> = Vec.new<Answer>()
+    list.push(Answer { slot: 0, busy: true, name: "studio-mac" })
+    list.push(Answer { slot: 1, busy: false, name: "studio-mac" })
+    list.push(Answer { slot: 7, busy: false, name: "ghost" })
+    assert answers(mut s, list)
+    assert s.hosts[0].name == "Mac (LAN)"
+    assert s.hosts[1].name == "studio-mac"
+    assert s.status(0) == Status.Streaming
+}
+
+test "add and remove" {
+    let s = two_hosts()
+    let _ = update(mut s, .ShowAdd)
+    let _ = update(mut s, .AddText("  100.64.0.2 "))
+    let fx = update(mut s, .ConfirmAdd)
+    assert fx.len() == 2 && fx[0] == Effect.Save && fx[1] == Effect.Ask
+    assert s.hosts[2].addr == "100.64.0.2" && !s.adding
+    let _ = update(mut s, .ShowAdd)
+    // An empty address adds nothing.
+    assert update(mut s, .ConfirmAdd).len() == 0
+    let _ = update(mut s, .AskDelete(1))
+    let gone = update(mut s, .ConfirmDelete)
+    assert gone.len() == 2 && gone[0] == Effect.Save && gone[1] == Effect.Ask
+    assert s.hosts.len() == 2 && s.hosts[0].addr == "192.168.0.16" && s.hosts[1].addr == "100.64.0.2"
+    assert s.sel == 0 && s.page == Page.Computers && !s.deleting
+}
+
+test "pages and settings" {
+    let s = two_hosts()
+    let fx = update(mut s, .OpenHost(1))
+    assert fx.len() == 1 && fx[0] == Effect.Ask
+    assert s.page == Page.Apps && s.sel == 1 && s.title() == "10.0.0.9"
+    assert update(mut s, .OpenHost(9)).len() == 0
+    let saved = update(mut s, .SetRate(3))
+    assert saved.len() == 1 && saved[0] == Effect.Save
+    // An unchanged value is not saved again, and an unknown one is ignored.
+    assert update(mut s, .SetRate(3)).len() == 0
+    assert update(mut s, .SetRate(9)).len() == 0
+    let go = update(mut s, .Launch)
+    assert go.len() == 1 && go[0] == Effect.Launch
+}
+
+test "viewer arguments" {
+    let s = two_hosts()
+    s.mode_ix = 1
+    let a = launch_args(s, "/bin/launcher")
+    let joined = std.text.join(a, " ")
+    assert joined.starts_with("sk-view --host 192.168.0.16 --title Mac (LAN) - sakusaku --size 1920x1248 --window 1024x665 --fps 60 --kbps 10000 --decoder vaapi --fullscreen")
+    assert joined.ends_with("--return /bin/launcher --return-arg 0")
+    let t = two_hosts()
+    let back: Vec<str> = Vec.new<str>()
+    back.push("x")
+    back.push("--back")
+    back.push("1")
+    assert !apply_args(mut t, back)
+    assert t.page == Page.Apps && t.sel == 1
+    let go: Vec<str> = Vec.new<str>()
+    go.push("--launch")
+    go.push("7")
+    // An unknown index falls back to the first PC.
+    assert apply_args(mut t, go) && t.sel == 0
+}

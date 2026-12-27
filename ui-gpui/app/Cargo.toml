@@ -1,0 +1,20 @@
+[package]
+name = "sakusaku-gpui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "sakusaku"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3.0"
+skui-model = { path = "../model" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["wayland"] }
+
+# Without "font-kit" the macOS build has no fonts and draws no text.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
