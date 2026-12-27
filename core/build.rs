@@ -1,7 +1,6 @@
-// Links the shared C core built by the top-level Makefile and, on Linux, generates the constants
-// the Rust viewer glue needs from the SDL3 and FFmpeg headers (tools/gen-ffi.c).
-//   macOS + "platform": build/libskshim.a (capture, encode, input injection, crypto) and frameworks.
-//   Linux, or without "platform": build/libskcore.a (crypto, clocks, host monitor).
+// Links the shared C core built by the top-level Makefile (build/libskcore.a: crypto, clocks, host
+// monitor) and, on Linux, generates the constants the Rust viewer glue needs from the SDL3 and FFmpeg
+// headers (tools/gen-ffi.c). The capture, encode and input glue for macOS is Rust (src/glue_mac.rs).
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -12,9 +11,8 @@ fn main() {
     let platform = std::env::var("CARGO_FEATURE_PLATFORM").is_ok();
     let macos = std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos";
     println!("cargo:rustc-link-search=native={}", build.display());
-    let lib = if platform && macos { "skshim" } else { "skcore" };
-    println!("cargo:rustc-link-lib=static={lib}");
-    println!("cargo:rerun-if-changed={}", build.join(format!("lib{lib}.a")).display());
+    println!("cargo:rustc-link-lib=static=skcore");
+    println!("cargo:rerun-if-changed={}", build.join("libskcore.a").display());
     if !platform { return; }
     if macos {
         for f in ["ApplicationServices", "Foundation", "ScreenCaptureKit", "VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"] {

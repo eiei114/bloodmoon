@@ -32,18 +32,9 @@ extern "C" {
     fn sk_random(buf: *mut u8, n: usize) -> c_int;
 }
 
-#[cfg(target_os = "macos")]
-extern "C" {
-    pub fn sk_cap_start(width: c_int, height: c_int, fps: c_int, bitrate_kbps: c_int) -> c_int;
-    pub fn sk_cap_next(buf: *mut u8, cap: usize, timeout_ms: c_int, capture_us: *mut u64, encoded_us: *mut u64, keyframe: *mut c_int) -> c_int;
-    pub fn sk_cap_request_idr();
-    pub fn sk_cap_stop();
-    pub fn sk_input_allowed() -> c_int;
-    pub fn sk_input_apply(events: *const u8, count: usize);
-    pub fn sk_input_release_all();
-    pub fn sk_display_size(width: *mut c_int, height: *mut c_int) -> c_int;
-    pub fn sk_hostname(buf: *mut u8, cap: usize) -> c_int;
-}
+/// The macOS sender glue (capture, encode, input injection), in Rust.
+#[cfg(all(target_os = "macos", feature = "platform"))]
+pub mod glue_mac;
 
 /// The Linux viewer glue (window, input, decode, drawing), in Rust.
 #[cfg(all(target_os = "linux", feature = "platform"))]
