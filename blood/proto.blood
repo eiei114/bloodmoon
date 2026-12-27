@@ -1,0 +1,125 @@
+namespace sakusaku
+
+// Shared pieces of the sender and the viewer: shim bindings, datagram framing, key loading.
+// Mirrors rust-v1/src/lib.rs; the wire format is in PROTOCOL.md.
+
+pub const T_VIDEO: u8 = 1u8
+pub const T_HELLO: u8 = 2u8
+pub const T_IDR: u8 = 3u8
+pub const T_BYE: u8 = 4u8
+pub const DIR_TO_VIEWER: u8 = 0u8
+pub const DIR_TO_SENDER: u8 = 1u8
+pub const HDR: u64 = 16
+pub const TAG: u64 = 16
+pub const VIDEO_HDR: u64 = 28
+pub const CHUNK: u64 = 1100
+pub const MAX_DGRAM: u64 = 1160
+
+pub extern service Shim {
+    fn seal(@ptr key: [u8], @ptr hdr: [u8], plain: [u8], @ptr mut out: [u8]) = "sk_seal"
+    fn open(@ptr key: [u8], @ptr hdr: [u8], input: [u8], @ptr mut out: [u8]) -> i32 = "sk_open"
+    fn now_us() -> u64 = "sk_now_us"
+    fn mono_us() -> u64 = "sk_mono_us"
+    fn random(mut buf: [u8]) -> i32 = "sk_random"
+    fn cap_start(width: i32, height: i32, fps: i32, kbps: i32) -> i32 = "sk_cap_start"
+    fn cap_next(mut buf: [u8], timeout_ms: i32, mut capture_us: u64, mut encoded_us: u64, mut keyframe: i32) -> i32 = "sk_cap_next"
+    fn cap_request_idr() = "sk_cap_request_idr"
+    fn cap_stop() = "sk_cap_stop"
+    fn win_open(width: i32, height: i32, title: std.ffi.CStr) -> i32 = "sk_win_open"
+    fn dec_open(use_vaapi: i32) -> i32 = "sk_dec_open"
+    fn decode_present(data: [u8], mut decode_us: u32, mut present_us: u32) -> i32 = "sk_decode_present"
+    fn win_poll() -> i32 = "sk_win_poll"
+    fn close() = "sk_close"
+}
+
+pub fn get_u16(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+}
+
+pub fn get_u32(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24)
+}
+
+pub fn get_u64(d: [u8], at: u64) -> u64 {
+    get_u32(d, at).to_u64() | (get_u32(d, at + 4).to_u64() << 32)
+}
+
+/// One direction of a session: builds headers with a counter that never repeats.
+pub struct Sealer {
+    key: Vec<u8>
+    hdr: Vec<u8>
+    dir: u8
+    session: u32
+    counter: u64
+}
+
+pub fn Sealer.new(key: Vec<u8>, dir: u8) -> Sealer needs { Shim } {
+    let seed: Vec<u8> = Vec.filled<u8>(4, 0u8)
+    let ok = Shim.random(mut seed)
+    assert ok == 0
+    Sealer { key: key.clone(), hdr: Vec.filled<u8>(HDR, 0u8), dir, session: get_u32(seed, 0), counter: 0 }
+}
+
+/// Writes header | ciphertext | tag into out and returns the datagram length.
+pub fn Sealer.seal(mut s: Sealer, kind: u8, plain: [u8], mut out: Vec<u8>) -> u64 needs { Shim } {
+    s.counter = s.counter + 1
+    s.hdr[0] = kind
+    s.hdr[1] = s.dir
+    s.hdr.put_u32_le(4, s.session)
+    s.hdr.put_u64_le(8, s.counter)
+    for i in 0..HDR { out[i] = s.hdr[i] }
+    Shim.seal(s.key, s.hdr, plain, mut out.slice_mut(HDR, out.len()))
+    HDR + plain.len() + TAG
+}
+
+@derive(Copy)
+pub struct Opened {
+    kind: u8
+    session: u32
+    counter: u64
+    len: u64
+}
+
+/// Checks and decrypts a datagram coming from the other direction. None = not ours or forged.
+pub fn open(key: Vec<u8>, expect_dir: u8, dgram: [u8], mut out: Vec<u8>) -> Option<Opened> needs { Shim } {
+    if dgram.len() < HDR + TAG { return .None }
+    if dgram[1] != expect_dir { return .None }
+    let n = dgram.len() - HDR
+    if out.len() < n - TAG { return .None }
+    let ok = Shim.open(key, dgram[0..HDR], dgram[HDR..dgram.len()], mut out)
+    if ok != 0 { return .None }
+    .Some(Opened { kind: dgram[0], session: get_u32(dgram, 4), counter: get_u64(dgram, 8), len: n - TAG })
+}
+
+priv fn hex_val(c: u8) -> u8 fails { std.Malformed } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10u8 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10u8 }
+    fail std.Malformed { at: 0 }
+}
+
+/// Reads a key file holding 64 hex characters.
+pub fn load_key(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let hex = text.trim()
+    if hex.len() != 64 { fail std.Malformed { at: 0 } }
+    let key: Vec<u8> = Vec.with_capacity<u8>(32)
+    for i in 0..32 {
+        key.push(hex_val(hex.byte(i * 2))? * 16u8 + hex_val(hex.byte(i * 2 + 1))?)
+    }
+    key
+}
+
+/// Minimal `--name value` argument lookup.
+pub fn arg(args: Vec<str>, name: str, default: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    default.clone()
+}
+
+pub fn parse_size(s: str) -> (i32, i32) fails { std.Malformed, std.Overflow } {
+    let parts = s.split("x")
+    if parts.len() != 2 { fail std.Malformed { at: 0 } }
+    (std.num.parse_u64(parts[0])?.to_i32(), std.num.parse_u64(parts[1])?.to_i32())
+}

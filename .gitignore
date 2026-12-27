@@ -1,0 +1,6 @@
+build/
+target/
+*.o
+.blood/
+blood/vendor/lib/
+blood/bin/
