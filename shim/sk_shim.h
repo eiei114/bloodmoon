@@ -24,6 +24,23 @@ int sk_cap_next(uint8_t *buf, size_t cap, int timeout_ms, uint64_t *capture_us, 
 void sk_cap_request_idr(void);
 void sk_cap_stop(void);
 
+// ---- input events (both sides) ----
+// One event is 12 bytes: kind u8 | a u8 | code u16 | x i32 | y i32 (little-endian).
+#define SK_INPUT_EVENT_SIZE 12
+#define SK_IN_KEY 1         // a = 1 down / 0 up, code = USB HID keyboard usage
+#define SK_IN_MOVE 2        // x, y = pointer position, 0..65535 across the picture
+#define SK_IN_BUTTON 3      // a = 1 left / 2 middle / 3 right, code = 1 down / 0 up, x, y = position
+#define SK_IN_WHEEL 4       // x, y = scroll amount in pixels
+#define SK_IN_RELEASE_ALL 5 // let go of every key and button (focus lost, stream ending)
+
+// ---- sender (macOS), input and host facts ----
+int sk_input_allowed(void); // 1 when this process may post input events
+void sk_input_apply(const uint8_t *events, size_t count);
+void sk_input_release_all(void);
+int sk_display_size(int *width, int *height);
+int sk_hostname(uint8_t *buf, size_t cap); // returns the length written
+int sk_cap_running(void);
+
 // ---- receiver (Linux) ----
 int sk_win_open(int width, int height, const char *title);
 int sk_dec_open(int use_vaapi);
@@ -32,6 +49,17 @@ int sk_dec_open(int use_vaapi);
 int sk_decode_present(const uint8_t *data, size_t len, uint32_t *decode_us, uint32_t *present_us);
 // Pumps window events. Bit 0 set = the user closed the window.
 int sk_win_poll(void);
+// Window with options. flags: bit 0 = start fullscreen.
+int sk_win_open2(int width, int height, const char *title, int flags);
+// Copies up to cap_events pending input events (12 bytes each) and returns how many.
+// Events are gathered by sk_win_poll(). Ctrl+Alt+Shift+Q asks to quit (bit 0 of sk_win_poll),
+// +X toggles fullscreen, +G toggles the keyboard grab.
+int sk_input_take(uint8_t *buf, size_t cap_events);
+// Two-thread viewer: the network thread decodes, the main thread waits for events and presents.
+// sk_win_wait bits: 1 quit, 2 a decoded picture is waiting, 4 input events are waiting.
+int sk_win_wait(int timeout_ms);
+int sk_decode(const uint8_t *data, size_t len, uint32_t *decode_us);
+int sk_present(uint32_t *present_us);
 void sk_close(void);
 
 #endif

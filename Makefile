@@ -4,14 +4,14 @@ OUT := build
 CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -fPIC
 
 ifeq ($(UNAME),Darwin)
-SHIM_OBJS := $(OUT)/sk_common.o $(OUT)/monocypher.o $(OUT)/sk_cap.o
-FRAMEWORKS := -framework Foundation -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
+SHIM_OBJS := $(OUT)/sk_common.o $(OUT)/monocypher.o $(OUT)/sk_cap.o $(OUT)/sk_input.o
+FRAMEWORKS := -framework ApplicationServices -framework Foundation -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 else
 SHIM_OBJS := $(OUT)/sk_common.o $(OUT)/monocypher.o $(OUT)/sk_view.o
 VIEW_CFLAGS := $(shell pkg-config --cflags sdl3 libavcodec libavutil)
 endif
 
-all: $(OUT)/libskshim.a
+all: $(OUT)/libskshim.a $(OUT)/libskcore.a
 
 $(OUT):
 	mkdir -p $(OUT)
@@ -25,10 +25,17 @@ $(OUT)/monocypher.o: shim/vendor/monocypher/monocypher.c | $(OUT)
 $(OUT)/sk_cap.o: shim/mac/sk_cap.m shim/sk_shim.h | $(OUT)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
 
+$(OUT)/sk_input.o: shim/mac/sk_input.c shim/sk_shim.h | $(OUT)
+	$(CC) $(CFLAGS) -Wno-initializer-overrides -c $< -o $@
+
 $(OUT)/sk_view.o: shim/linux/sk_view.c shim/sk_shim.h | $(OUT)
 	$(CC) $(CFLAGS) $(VIEW_CFLAGS) -c $< -o $@
 
 $(OUT)/libskshim.a: $(SHIM_OBJS)
+	rm -f $@ && ar rcs $@ $^
+
+# Crypto and clocks only: what the launcher UI needs to ask a host whether it is up.
+$(OUT)/libskcore.a: $(OUT)/sk_common.o $(OUT)/monocypher.o
 	rm -f $@ && ar rcs $@ $^
 
 capdump: $(OUT)/libskshim.a tools/capdump.c

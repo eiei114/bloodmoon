@@ -6,7 +6,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd); OUT=/tmp/sk-bench; mkdir -p $OUT
 SSH='ssh -o BatchMode=yes -o ConnectTimeout=8 -o ControlMaster=auto -o ControlPath=/tmp/ssh-omarchy-%C -o ControlPersist=1800 omarchy'
 name=$1; kind=$2; shift 2
-off() { python3 $ROOT/bench/offset.py $SSH python3 -u /tmp/sk-tsrv.py | cut -d' ' -f1; }
+off() { python3 $ROOT/bench/offset.py $SSH python3 -u Projects/sakusaku-stream/bench/tsrv.py | cut -d' ' -f1; }
 o1=$(off)
 SP=''
 if [ "$kind" = sakusaku ]; then

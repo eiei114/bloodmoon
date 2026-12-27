@@ -1,0 +1,31 @@
+[package]
+name = "sakusaku"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[features]
+# "platform" links the capture/decode/window glue. Without it only crypto and clocks are linked,
+# which is all the launcher UI needs.
+default = ["platform"]
+platform = []
+
+[[bin]]
+name = "sk-send"
+path = "src/bin/sk_send.rs"
+required-features = ["platform"]
+
+[[bin]]
+name = "sk-view"
+path = "src/bin/sk_view.rs"
+required-features = ["platform"]
+
+[[bin]]
+name = "sk-probe"
+path = "src/bin/sk_probe.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

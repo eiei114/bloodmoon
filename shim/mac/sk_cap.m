@@ -139,8 +139,14 @@ static void sk_set(CFStringRef key, CFTypeRef value) {
     if (s != noErr) fprintf(stderr, "sk: encoder property %s refused (%d)\n", CFStringGetCStringPtr(key, kCFStringEncodingUTF8) ?: "?", (int)s);
 }
 
+int sk_cap_running(void) { return g_stream != nil && !atomic_load(&g_stopped); }
+
 int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
     @autoreleasepool {
+        if (g_stream) return -5; // already running: stop first
+        atomic_store(&g_stopped, 0); atomic_store(&g_want_idr, 0);
+        atomic_store(&g_stat_n, 0); atomic_store(&g_stat_deliver_us, 0); atomic_store(&g_stat_encode_us, 0);
+        g_last_pts_value = 0;
         __block SCDisplay *display = nil;
         __block NSError *err = nil;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -166,7 +172,7 @@ int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
         OSStatus s = llrc ? VTCompressionSessionCreate(NULL, width, height, codec, spec, NULL, NULL, sk_vt_out, NULL, &g_vt) : -1;
         CFRelease(spec);
         if (s != noErr) {
-            fprintf(stderr, "sk: low-latency rate control unavailable (%d), using the default\n", (int)s);
+            if (llrc) fprintf(stderr, "sk: low-latency rate control unavailable (%d), using the default\n", (int)s);
             s = VTCompressionSessionCreate(NULL, width, height, codec, NULL, NULL, NULL, sk_vt_out, NULL, &g_vt);
         }
         if (s != noErr) { fprintf(stderr, "sk: encoder create failed (%d)\n", (int)s); return -2; }
@@ -259,5 +265,10 @@ void sk_cap_stop(void) {
         g_stream = nil;
     }
     if (g_vt) { VTCompressionSessionInvalidate(g_vt); CFRelease(g_vt); g_vt = NULL; }
+    if (g_queue) dispatch_sync(g_queue, ^{ if (g_last_pb) { CVBufferRelease(g_last_pb); g_last_pb = NULL; } });
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < g_qlen; i++) free(g_q[(g_qhead + i) % SK_QCAP].data);
+    g_qhead = 0; g_qlen = 0;
+    pthread_mutex_unlock(&g_mu);
     pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
 }
