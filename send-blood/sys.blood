@@ -1,4 +1,4 @@
-namespace sksend
+namespace bmsend
 
 // Everything the sender calls outside Blood, and raw memory access. C pointers are u64 addresses.
 // Two things rely on the arm64 calling convention (this program is for Apple silicon):
@@ -7,11 +7,11 @@ namespace sksend
 
 pub extern service Sys {
     // the shared C core
-    fn seal(key: u64, hdr: u64, plain: u64, n: u64, out: u64) = "sk_seal"
-    fn open(key: u64, hdr: u64, input: u64, n: u64, out: u64) -> i32 = "sk_open"
-    fn now_us() -> u64 = "sk_now_us"
-    fn mono_us() -> u64 = "sk_mono_us"
-    fn random(buf: u64, n: u64) -> i32 = "sk_random"
+    fn seal(key: u64, hdr: u64, plain: u64, n: u64, out: u64) = "bm_seal"
+    fn open(key: u64, hdr: u64, input: u64, n: u64, out: u64) -> i32 = "bm_open"
+    fn now_us() -> u64 = "bm_now_us"
+    fn mono_us() -> u64 = "bm_mono_us"
+    fn random(buf: u64, n: u64) -> i32 = "bm_random"
     // libc
     fn calloc(count: u64, size: u64) -> u64 = "calloc"
     fn free(p: u64) = "free"
@@ -134,14 +134,14 @@ pub extern service Sys {
     fn opus_plain(encoder: u64, request: i32) -> i32 = "opus_encoder_ctl"
     fn opus_set(encoder: u64, request: i32, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64, value: u64) -> i32 = "opus_encoder_ctl"
     // the addresses of this program's own callbacks
-    @c_symbol("sks_tap_io") fn tap_io_fn() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, u64) -> i32>
-    @c_symbol("sks_did_output") fn did_output_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, i64) -> ()>
-    @c_symbol("sks_did_stop") fn did_stop_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
-    @c_symbol("sks_encoded") fn encoded_fn() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64) -> ()>
-    @c_symbol("sks_keyframe_from_last") fn keyframe_fn() -> std.ffi.CFn<fn(u64) -> ()>
-    @c_symbol("sks_nothing") fn nothing_fn() -> std.ffi.CFn<fn(u64) -> ()>
-    @c_symbol("sks_block_object_error") fn block_object_error_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
-    @c_symbol("sks_block_error") fn block_error_fn() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("bms_tap_io") fn tap_io_fn() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, u64) -> i32>
+    @c_symbol("bms_did_output") fn did_output_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, i64) -> ()>
+    @c_symbol("bms_did_stop") fn did_stop_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("bms_encoded") fn encoded_fn() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64) -> ()>
+    @c_symbol("bms_keyframe_from_last") fn keyframe_fn() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("bms_nothing") fn nothing_fn() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("bms_block_object_error") fn block_object_error_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("bms_block_error") fn block_error_fn() -> std.ffi.CFn<fn(u64, u64) -> ()>
 }
 
 /// objc_msgSend in the argument shapes the capture setup needs, called through its address.

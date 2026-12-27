@@ -1,8 +1,8 @@
-namespace skview
+namespace bmview
 
 // The sound. What the sender plays arrives as 48 kHz stereo, a few milliseconds per datagram, either
 // as 16-bit samples or as Opus, and goes to the default output through SDL. Ported from the sound
-// parts of core/src/glue_linux.rs and core/src/bin/sk_view.rs.
+// parts of core/src/glue_linux.rs and core/src/bin/bm_view.rs.
 //
 // How much is still queued when a datagram arrives is the cushion against late datagrams, and it is
 // all delay: it starts small, grows when datagrams do come late, shrinks again when they stop doing
@@ -79,7 +79,7 @@ pub fn Sound.open(wanted: bool, cushion_ms: u64) -> Sound needs { SdlAudio, std.
             spec.push(48000)
             stream = SdlAudio.open_stream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK.to_u32(), spec, 0, 0)
         }
-        if stream == 0 { std.sys.Stdio.eprintln("sk-view: no sound output, the stream stays silent") } else { let _ = SdlAudio.resume(stream) }
+        if stream == 0 { std.sys.Stdio.eprintln("bloodmoon-view: no sound output, the stream stays silent") } else { let _ = SdlAudio.resume(stream) }
     }
     Sound { stream, silence: Vec.filled<u8>(CUSHION_MAX, 0u8), floor, cushion: floor }
 }

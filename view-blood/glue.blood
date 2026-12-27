@@ -1,4 +1,4 @@
-namespace skview
+namespace bmview
 
 // Linux viewer glue in Blood: the SDL3 window, input capture, HEVC decode, and the picture on screen.
 // Ported from core/src/glue_linux.rs. The picture never passes through main memory: the VAAPI surface
@@ -166,7 +166,7 @@ pub fn Decoder.open(use_vaapi: bool, zero_copy: bool) -> Decoder needs { Av, std
             wr_i32(ctx + CTX_EXTRA_HW_FRAMES.to_u64(), 4)
             hw = true
         } else {
-            std.sys.Stdio.eprintln("sk: VAAPI unavailable, decoding on the CPU")
+            std.sys.Stdio.eprintln("bloodmoon: VAAPI unavailable, decoding on the CPU")
         }
     }
     if Av.open2(ctx, codec, 0) < 0 { fail GlueError { what: "decoder failed to open" } }
@@ -201,7 +201,7 @@ pub fn Decoder.decode(mut d: Decoder, data: [u8]) -> Decoded needs { Av, Mem, st
             out_format = AV_PIX_FMT_DRM_PRIME.to_i32()
         } else {
             if d.zero_copy {
-                std.sys.Stdio.eprintln("sk: this driver cannot share surfaces, copying frames through memory")
+                std.sys.Stdio.eprintln("bloodmoon: this driver cannot share surfaces, copying frames through memory")
                 d.zero_copy = false
             }
             Av.frame_unref(out)
@@ -262,7 +262,7 @@ priv fn shader(kind: u32, source: std.ffi.CStr) -> u32 needs { Gl } fails { Glue
 }
 
 pub fn Window.open(width: i32, height: i32, title: str, fullscreen: bool, hidpi: bool) -> Window needs { Sdl, Gl, Egl, Wl } fails { GlueError } {
-    let _ = Sdl.set_app_metadata(c"sakusaku-view", c"0.2", c"dev.sakusaku.view")
+    let _ = Sdl.set_app_metadata(c"bloodmoon-view", c"0.2", c"dev.bloodmoon.view")
     if Sdl.init(SDL_INIT_VIDEO.to_u32()) == 0u8 { fail GlueError { what: "SDL_Init failed" } }
     let _ = Sdl.gl_set_attribute(SDL_GL_CONTEXT_PROFILE_MASK.to_i32(), SDL_GL_CONTEXT_PROFILE_ES.to_i32())
     let _ = Sdl.gl_set_attribute(SDL_GL_CONTEXT_MAJOR_VERSION.to_i32(), 3)
@@ -270,7 +270,7 @@ pub fn Window.open(width: i32, height: i32, title: str, fullscreen: bool, hidpi:
     let flags = SDL_WINDOW_OPENGL.to_u64() | (if hidpi { SDL_WINDOW_HIGH_PIXEL_DENSITY.to_u64() } else { 0 })
     // Not resizable: the compositor floats fixed-size windows instead of tiling them.
     let win: u64 = provide { std.mem.Arena } {
-        let t = std.ffi.CStr.from_str(title) ?? c"sakusaku"
+        let t = std.ffi.CStr.from_str(title) ?? c"bloodmoon"
         Sdl.create_window(t, width, height, flags)
     }
     if win == 0 { fail GlueError { what: "could not open a window" } }

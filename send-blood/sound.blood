@@ -1,8 +1,8 @@
-namespace sksend
+namespace bmsend
 
 // The sound. Everything the system plays is read from a Core Audio tap, 10 ms at a time, and sent as
 // Opus (or as 16-bit samples when the viewer did not ask for Opus). Ported from the sound parts of
-// core/src/glue_mac.rs and core/src/bin/sk_send.rs. Like the video path, the callback runs on a thread
+// core/src/glue_mac.rs and core/src/bin/bm_send.rs. Like the video path, the callback runs on a thread
 // Blood did not start, so all it touches is the stream block and plain buffers.
 
 pub const S_SOUND: u64 = 400       // 1 while the tap is being read
@@ -118,7 +118,7 @@ priv fn to_i16(bits: u32) -> i32 {
 
 /// The tap's callback: 10 ms of what the system plays. Runs on Core Audio's own thread for the device.
 /// `input` is an AudioBufferList: the number of buffers, then per buffer its channels, bytes and address.
-@c_fn("sks_tap_io")
+@c_fn("bms_tap_io")
 pub fn tap_io(device: u32, now: u64, input: u64, input_time: u64, output: u64, output_time: u64, s: u64) -> i32 {
     provide { std.Unsafe, Sys } {
         if rd64(s + S_SOUND) == 0 { return 0 }
@@ -174,7 +174,7 @@ pub fn sound_start(s: u64, opus: bool, mute: bool) -> str needs { Sys, Msg, std.
     if cls == 0 { return "this macOS has no audio taps" }
     let description = Msg.get1(send, Msg.get(send, cls, Sys.sel(c"alloc")), Sys.sel(c"initStereoGlobalTapButExcludeProcesses:"), Msg.get(send, Sys.get_class(c"NSArray"), Sys.sel(c"array")))
     if description == 0 { return "no tap description" }
-    Msg.set_u64(send, description, Sys.sel(c"setName:"), text(send, c"sakusaku"))
+    Msg.set_u64(send, description, Sys.sel(c"setName:"), text(send, c"bloodmoon"))
     Msg.set_bool(send, description, Sys.sel(c"setPrivate:"), 1u8)
     // "Muted when tapped" (2): the sound stays away from the speakers only while somebody reads the tap,
     // so it comes back by itself when the reading stops, whatever the reason.
@@ -211,7 +211,7 @@ pub fn sound_start(s: u64, opus: bool, mute: bool) -> str needs { Sys, Msg, std.
     Msg.put2(send, entry, set, yes_no(send, false), text(send, c"drift"))
     let about = Msg.get(send, Sys.get_class(c"NSMutableDictionary"), Sys.sel(c"dictionary"))
     Msg.put2(send, about, set, Msg.get(send, Msg.get(send, Sys.get_class(c"NSUUID"), Sys.sel(c"UUID")), Sys.sel(c"UUIDString")), text(send, c"uid"))
-    Msg.put2(send, about, set, text(send, c"sakusaku"), text(send, c"name"))
+    Msg.put2(send, about, set, text(send, c"bloodmoon"), text(send, c"name"))
     Msg.put2(send, about, set, yes_no(send, true), text(send, c"private"))
     Msg.put2(send, about, set, yes_no(send, false), text(send, c"stacked"))
     Msg.put2(send, about, set, yes_no(send, true), text(send, c"tapautostart"))

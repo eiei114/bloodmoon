@@ -1,7 +1,7 @@
-namespace sksend
+namespace bmsend
 
-// sk-send in Blood: waits for a viewer, then captures the Mac screen for it and applies its keyboard
-// and mouse input. Ported from core/src/bin/sk_send.rs. One thread sleeps on the socket (for ever while
+// bloodmoon-send in Blood: waits for a viewer, then captures the Mac screen for it and applies its keyboard
+// and mouse input. Ported from core/src/bin/bm_send.rs. One thread sleeps on the socket (for ever while
 // no viewer is connected) and handles hello / keyframe requests / bye / ping / input; video goes out
 // on the encoder's thread (capture.blood) and sound on the thread of the tap it is read from (sound.blood).
 // --service is the mode for the login service (tools/install-mac-service.sh), --ask shows the
@@ -106,7 +106,7 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     // recording and input. Until then it leaves again; launchd starts it anew every few seconds,
     // because a running program does not see a screen recording permission granted after it started.
     let service = flag(args, "--service")
-    let waiting = "$home/Library/Application Support/sakusaku/waiting"
+    let waiting = "$home/Library/Application Support/bloodmoon/waiting"
     if service && !(Sys.screen_allowed() != 0u8 && Sys.input_trusted() != 0u8) {
         // Said once an hour, not at every start: the file holds when it was last said.
         let said = std.num.parse_u64((std.sys.Fs.read_text(waiting) ?? "").trim()) ?? 0
@@ -114,7 +114,7 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
         if now_s < said || now_s - said >= 3600 {
             log(scratch, "waiting for permission in System Settings > Privacy & Security: screen recording ${allowed(Sys.screen_allowed() != 0u8)}, accessibility ${allowed(Sys.input_trusted() != 0u8)}")
             try {
-                std.sys.Fs.make_dir_all("$home/Library/Application Support/sakusaku")?
+                std.sys.Fs.make_dir_all("$home/Library/Application Support/bloodmoon")?
                 std.sys.Fs.write(waiting, to_bytes("$now_s"))?
             } catch { std.sys.IoError { .. } => () }
         }
@@ -123,7 +123,7 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     }
     if service { try { std.sys.Fs.remove(waiting)? } catch { std.sys.IoError { .. } => () } }
     let show_stats = flag(args, "--stats")
-    let key_path = arg(args, "--key", "$home/.config/sakusaku/key")
+    let key_path = arg(args, "--key", "$home/.config/bloodmoon/key")
     if !load_key(key_path, s + S_KEY) {
         std.sys.Stdio.eprintln("$key_path: missing, or not 64 hex characters")
         return 2u8
@@ -131,7 +131,7 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     let port = std.num.parse_u64(arg(args, "--port", "47810")) ?? 47810
     let default_fps = std.num.parse_u64(arg(args, "--fps", "60")) ?? 60
     let default_kbps = std.num.parse_u64(arg(args, "--kbps", "10000")) ?? 10000
-    let timeline_factor = std.num.parse_u64(std.os.env("SK_VT_TL_FACTOR") ?? "8") ?? 8
+    let timeline_factor = std.num.parse_u64(std.os.env("BLOODMOON_VT_TL_FACTOR") ?? "8") ?? 8
 
     // The socket, bound to every address. Nothing here blocks except poll.
     let fd = Sys.socket(2, 2, 0)
@@ -144,7 +144,7 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     if !bound && fd >= 0 && service {
         // A sender started by hand holds the port: the service takes over from it.
         log(scratch, "UDP port $port is in use: stopping a sender that was started by hand")
-        let _ = Sys.system(c"/usr/bin/pkill -x sk-send")
+        let _ = Sys.system(c"/usr/bin/pkill -x bloodmoon-send")
         let tries: u64 = 0
         while !bound && tries < 20 {
             let _ = Sys.poll(0, 0u32, 200)
@@ -206,7 +206,7 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     let st_encode: u64 = 0
     let st_send: u64 = 0
     let st_bytes: u64 = 0
-    log(scratch, "sk-send ready")
+    log(scratch, "bloodmoon-send ready")
 
     while true {
         // With no viewer there is nothing to time out: sleep until a datagram arrives.
@@ -226,8 +226,8 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
             let len = n - HDR - TAG
             let has_peer = rd64(s + S_PEER_SET) != 0
             if kind == T_PING {
-                if len != 24 || !same(ctl, b"SKPING__") { continue }
-                copy_text(plain, b"SKPONG__")
+                if len != 24 || !same(ctl, b"BM_PING_") { continue }
+                copy_text(plain, b"BM_PONG_")
                 let _ = Sys.memcpy(plain + 8, ctl + 16, 8)
                 let mode = Sys.display_mode(Sys.main_display())
                 put(plain + 16, if mode != 0 { Sys.mode_pixel_width(mode) } else { 0 }, 2)
@@ -247,7 +247,7 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
                 Sys.seal(s + S_KEY, out, plain, 22 + name_len, out + HDR)
                 let _ = Sys.sendto(fd, out, HDR + 22 + name_len + TAG, 0, from, 16u32)
             } else if kind == T_HELLO {
-                if len < 16 || !same(ctl, b"SAKUSAKU") { continue }
+                if len < 16 || !same(ctl, b"BM_HELLO") { continue }
                 let fresh = o_session != session || !has_peer
                 if !fresh && o_counter <= counter { continue }
                 let theirs = get(ctl + 8, 8)

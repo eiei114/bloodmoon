@@ -1,4 +1,4 @@
-namespace sksend
+namespace bmsend
 
 // Turns the viewer's input events into real keyboard and mouse events (CoreGraphics).
 // Needs the Accessibility permission. Ported from core/src/glue_mac.rs; used by the control thread only.

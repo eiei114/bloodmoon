@@ -1,4 +1,4 @@
-namespace skui
+namespace bmui
 
 // Launcher logic without any window: the state, the messages, and what each message does.
 // Round 3 of the rewrite relay, ported back from ui-gpui/model/src/lib.rs. What came back from Rust:
@@ -203,7 +203,7 @@ pub fn answers(mut s: State, list: Vec<Answer>) -> bool {
     renamed
 }
 
-// ---- settings file: ~/.config/sakusaku/client.conf, one key=value per line ----
+// ---- settings file: ~/.config/bloodmoon/client.conf, one key=value per line ----
 
 pub fn index_or(text: str, limit: u64, fallback: u64) -> u64 {
     let n = std.num.parse_u64(text.trim()) ?? fallback
@@ -244,11 +244,11 @@ pub fn launch_args(s: State, self_path: str) -> Vec<str> {
     if s.sel >= s.hosts.len() { return a }
     let w = SIZE_W[s.size_ix]
     let h = SIZE_H[s.size_ix]
-    a.push("sk-view")
+    a.push("bloodmoon-view")
     a.push("--host")
     a.push(s.hosts[s.sel].addr.clone())
     a.push("--title")
-    a.push("${s.hosts[s.sel].name} - sakusaku")
+    a.push("${s.hosts[s.sel].name} - bloodmoon")
     a.push("--size")
     a.push(SIZES[s.size_ix].clone())
     a.push("--window")

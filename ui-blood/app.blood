@@ -1,17 +1,17 @@
-namespace skui
+namespace bmui
 
-// sakusaku launcher, Blood + pkg/ui: the PC list, the app list and the settings page, laid out like Moonlight.
+// bloodmoon launcher, Blood + pkg/ui: the PC list, the app list and the settings page, laid out like Moonlight.
 // The rules live in model.blood; this file draws the state and carries out the effects the model asks for.
-// Starting a stream replaces this process with the viewer (sk-view); the viewer starts this
+// Starting a stream replaces this process with the viewer (bloodmoon-view); the viewer starts this
 // program again when the stream ends, so nothing of the launcher stays in memory while streaming.
 
-/// The C core shared with the Rust launcher: host monitor and process hand-over (shim/sk_monitor.c).
+/// The C core shared with the Rust launcher: host monitor and process hand-over (shim/bm_monitor.c).
 pub extern service Core {
-    fn mon_open(key_path: [u8]) -> i32 = "sk_mon_open"
-    fn mon_ping(slot: i32, host_port: [u8]) = "sk_mon_ping"
-    fn mon_poll(mut out: [u8]) -> i32 = "sk_mon_poll"
-    fn exec(path: [u8], args: [u8]) -> i32 = "sk_exec"
-    fn sleep_ms(ms: i32) = "sk_sleep_ms"
+    fn mon_open(key_path: [u8]) -> i32 = "bm_mon_open"
+    fn mon_ping(slot: i32, host_port: [u8]) = "bm_mon_ping"
+    fn mon_poll(mut out: [u8]) -> i32 = "bm_mon_poll"
+    fn exec(path: [u8], args: [u8]) -> i32 = "bm_exec"
+    fn sleep_ms(ms: i32) = "bm_sleep_ms"
 }
 
 const RECORD: u64 = 72
@@ -24,10 +24,10 @@ pub struct Shell {
 
 // ---- effects ----
 
-priv fn conf_path(home: str) -> str { "$home/.config/sakusaku/client.conf" }
+priv fn conf_path(home: str) -> str { "$home/.config/bloodmoon/client.conf" }
 
 priv fn save(s: State, sh: Shell) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.make_dir_all("${sh.home}/.config/sakusaku")? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.make_dir_all("${sh.home}/.config/bloodmoon")? } catch { std.sys.IoError { .. } => () }
     let _ = try { std.sys.write_text(conf_path(sh.home), render_conf(s))? } catch { std.sys.IoError { .. } => () }
 }
 
@@ -49,9 +49,17 @@ priv fn read_answers() -> Vec<Answer> needs { Core } {
     out
 }
 
+/// The viewer that belongs to this launcher: view-blood/bin/bloodmoon-view of the checkout this launcher was
+/// built in (it is ui-blood/bin/bloodmoon there). Elsewhere, the usual place under the home directory.
+priv fn viewer_beside(self_path: str, home: str) -> str {
+    let tail = "/ui-blood/bin/bloodmoon"
+    if self_path.ends_with(tail) { return "${self_path[0..self_path.len() - tail.len()]}/view-blood/bin/bloodmoon-view" }
+    "$home/Projects/bloodmoon/view-blood/bin/bloodmoon-view"
+}
+
 /// Replaces this process with the viewer. Returns only when that failed, with the reason.
 priv fn launch(s: State, sh: Shell) -> str needs { Core, std.sys.Env } {
-    let viewer = std.os.env("SAKUSAKU_VIEW") ?? "${sh.home}/Projects/sakusaku-stream/view-blood/bin/sk-view"
+    let viewer = std.os.env("BLOODMOON_VIEW") ?? viewer_beside(sh.self_path, sh.home)
     let argv = launch_args(s, sh.self_path)
     if argv.len() == 0 { return "No PC selected" }
     let packed = std.bytes.Bytes.with_capacity(512)
@@ -223,7 +231,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         ui.kit.dialog(mut v, "add", s.adding, "Add PC", .Dark, .CancelAdd) { mut v =>
             v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmAdd)
             v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelAdd)
-            v.text("hint", "IP address or host name of the PC running sk-send", muted)
+            v.text("hint", "IP address or host name of the PC running bloodmoon-send", muted)
             v.field("addr", "Address", s.add_text, ui.FieldSpec {}, { move t => Msg.AddText(t) })
             v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
                 ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, .Dark, .CancelAdd)
@@ -247,7 +255,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 /// `ui.run` with one difference: how long an idle window sleeps between looks at the host
 /// (`wait_ms`; ui.run uses 16). Input still wakes it at once.
 priv fn run(move s: State, sh: Shell, wait_ms: u64) -> u8 needs { ui.WindowHost, Core, std.sys.Fs, std.sys.Env } {
-    let win = ui.Window.open(1024.0, 640.0, "sakusaku", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let win = ui.Window.open(1024.0, 640.0, "bloodmoon", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !win.is_open() { return 2u8 }
     defer win.close()
     let scene = ui.Scene.new<Msg>(1024.0, 640.0)
@@ -278,11 +286,11 @@ priv fn run(move s: State, sh: Shell, wait_ms: u64) -> u8 needs { ui.WindowHost,
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, Core } {
         let home = std.os.env("HOME") ?? ""
-        let sh = Shell { home: home.clone(), self_path: std.os.env("SAKUSAKU_UI") ?? (std.sys.Process.self_path() ?? "") }
+        let sh = Shell { home: home.clone(), self_path: std.os.env("BLOODMOON_UI") ?? (std.sys.Process.self_path() ?? "") }
         let s = State { hosts: Vec.new<Host>() }
         parse_conf(std.sys.Fs.read_text(conf_path(home)) ?? "", mut s)
         let launch_now = apply_args(mut s, std.os.args())
-        if Core.mon_open("") != 0 { s.note = "Key file ~/.config/sakusaku/key is missing or invalid" }
+        if Core.mon_open("") != 0 { s.note = "Key file ~/.config/bloodmoon/key is missing or invalid" }
         if launch_now { s.note = launch(s, sh) }
         // Ask the hosts before the window opens, so the first frame already shows who is up.
         let _ = update(mut s, .Refresh)
@@ -291,7 +299,7 @@ pub fn main() -> u8 {
         if answers(mut s, read_answers()) { save(s, sh) }
         // Measured on Omarchy with the window idle: 16 ms costs 0.2% of a core, 100 ms 0.1%, 500 ms 0.0%.
         // Clicks, keys and timers were as prompt at 500 ms as at 16.
-        let wait_ms = std.num.parse_u64(std.os.env("SAKUSAKU_WAIT_MS") ?? "500") ?? 500
+        let wait_ms = std.num.parse_u64(std.os.env("BLOODMOON_WAIT_MS") ?? "500") ?? 500
         run(move s, sh, wait_ms)
     }
 }

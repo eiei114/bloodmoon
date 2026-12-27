@@ -1,7 +1,7 @@
-namespace sksend
+namespace bmsend
 
 // Screen capture (ScreenCaptureKit), HEVC encode (VideoToolbox) and the video send path.
-// Ported from core/src/glue_mac.rs and the frame sender in core/src/bin/sk_send.rs.
+// Ported from core/src/glue_mac.rs and the frame sender in core/src/bin/bm_send.rs.
 //
 // Callbacks arrive on threads Blood did not start and carry only an address, so everything they
 // touch lives in one block of plain memory (the "stream block") at fixed offsets. The control
@@ -105,7 +105,7 @@ priv fn encode(s: u64, picture: u64, capture_us: u64, force_key: bool) needs { S
 }
 
 /// SCStreamOutput: a new picture of the screen.
-@c_fn("sks_did_output")
+@c_fn("bms_did_output")
 pub fn did_output(this: u64, cmd: u64, stream: u64, sample: u64, kind: i64) {
     provide { std.Unsafe, Sys } {
         let s = rd64(Sys.indexed_ivars(this))
@@ -139,7 +139,7 @@ pub fn did_output(this: u64, cmd: u64, stream: u64, sample: u64, kind: i64) {
 }
 
 /// SCStreamDelegate: the system ended the capture.
-@c_fn("sks_did_stop")
+@c_fn("bms_did_stop")
 pub fn did_stop(this: u64, cmd: u64, stream: u64, error: u64) {
     provide { std.Unsafe, Sys } {
         let s = rd64(Sys.indexed_ivars(this))
@@ -148,7 +148,7 @@ pub fn did_stop(this: u64, cmd: u64, stream: u64, error: u64) {
 }
 
 /// VideoToolbox: a frame is encoded. Runs on the encoder's thread, one frame at a time.
-@c_fn("sks_encoded")
+@c_fn("bms_encoded")
 pub fn encoded(s: u64, tag: u64, status: i32, flags: u32, sample: u64) {
     provide { std.Unsafe, Sys } {
         let capture_us = rd64(tag)
@@ -197,7 +197,7 @@ pub fn encoded(s: u64, tag: u64, status: i32, flags: u32, sample: u64) {
 }
 
 /// Re-encodes the newest picture as a keyframe when no new picture came since the request (a still screen).
-@c_fn("sks_keyframe_from_last")
+@c_fn("bms_keyframe_from_last")
 pub fn keyframe_from_last(s: u64) {
     provide { std.Unsafe, Sys } {
         if rd64(s + S_STOPPED) != 0 || rd64(s + S_LAST_PICTURE) == 0 || rd64(s + S_WANT_KEY) == 0 { return }
@@ -206,12 +206,12 @@ pub fn keyframe_from_last(s: u64) {
     }
 }
 
-@c_fn("sks_nothing")
+@c_fn("bms_nothing")
 pub fn nothing(ctx: u64) {}
 
 /// Completion handler shaped (object, error): keeps the object for the waiting thread.
 /// The block is 40 bytes: the usual 32, then the address of [semaphore, object, error].
-@c_fn("sks_block_object_error")
+@c_fn("bms_block_object_error")
 pub fn block_object_error(block: u64, object: u64, error: u64) {
     provide { std.Unsafe, Sys } {
         let wait = rd64(block + 32)
@@ -222,7 +222,7 @@ pub fn block_object_error(block: u64, object: u64, error: u64) {
 }
 
 /// Completion handler shaped (error).
-@c_fn("sks_block_error")
+@c_fn("bms_block_error")
 pub fn block_error(block: u64, error: u64) {
     provide { std.Unsafe, Sys } {
         let wait = rd64(block + 32)
@@ -264,9 +264,9 @@ priv fn wait_block(s: u64, invoke: u64, seconds: i64, start: |u64| -> ()) -> (u6
 
 /// The class ScreenCaptureKit delivers to, registered once.
 priv fn output_class() -> u64 needs { Sys } {
-    let existing = Sys.get_class(c"SkScreenOutputBlood")
+    let existing = Sys.get_class(c"BmScreenOutput")
     if existing != 0 { return existing }
-    let cls = Sys.allocate_class(Sys.get_class(c"NSObject"), c"SkScreenOutputBlood", 0)
+    let cls = Sys.allocate_class(Sys.get_class(c"NSObject"), c"BmScreenOutput", 0)
     let _ = Sys.add_method(cls, Sys.sel(c"stream:didOutputSampleBuffer:ofType:"), Sys.did_output_fn().raw(), c"v@:@^{opaqueCMSampleBuffer=}q")
     let _ = Sys.add_method(cls, Sys.sel(c"stream:didStopWithError:"), Sys.did_stop_fn().raw(), c"v@:@@")
     let output = Sys.get_protocol(c"SCStreamOutput")
@@ -320,7 +320,7 @@ pub fn capture_start(s: u64, width: u64, height: u64, fps: u64, kbps: u64, timel
     let _ = Sys.vt_prepare(vt)
 
     // The capture stream. The object it delivers to carries the stream block's address behind its fields.
-    let queue = Sys.queue_create(c"sk.capture", Sys.queue_attr_qos(0, 0x21u32, 0))
+    let queue = Sys.queue_create(c"bloodmoon.capture", Sys.queue_attr_qos(0, 0x21u32, 0))
     wr64(s + S_QUEUE, queue)
     let output = Sys.create_instance(output_class(), 8)
     wr64(Sys.indexed_ivars(output), s)

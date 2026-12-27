@@ -1,5 +1,5 @@
 // macOS sender glue: ScreenCaptureKit capture -> VideoToolbox HEVC -> a small queue.
-// The language side only pulls finished access units with sk_cap_next().
+// The language side only pulls finished access units with bm_cap_next().
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -10,11 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
-#include "../sk_shim.h"
+#include "../bm_shim.h"
 
-typedef struct { uint8_t *data; size_t len; uint64_t capture_us, encoded_us; int key; } sk_frame;
-#define SK_QCAP 8
-static sk_frame g_q[SK_QCAP];
+typedef struct { uint8_t *data; size_t len; uint64_t capture_us, encoded_us; int key; } bm_frame;
+#define BM_QCAP 8
+static bm_frame g_q[BM_QCAP];
 static int g_qhead, g_qlen;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
@@ -25,32 +25,32 @@ static dispatch_queue_t g_queue;
 static CVImageBufferRef g_last_pb; // touched only on g_queue
 static int64_t g_last_pts_value;
 static int g_h264, g_timeline, g_flush;
-typedef struct { uint64_t capture_us, callback_us; } sk_tag;
+typedef struct { uint64_t capture_us, callback_us; } bm_tag;
 static _Atomic uint64_t g_stat_n, g_stat_deliver_us, g_stat_encode_us;
 
-static void sk_push(uint8_t *data, size_t len, uint64_t capture_us, int key) {
+static void bm_push(uint8_t *data, size_t len, uint64_t capture_us, int key) {
     pthread_mutex_lock(&g_mu);
-    if (g_qlen == SK_QCAP) {
+    if (g_qlen == BM_QCAP) {
         // The consumer fell behind: the reference chain is broken, start over from a keyframe.
-        for (int i = 0; i < g_qlen; i++) free(g_q[(g_qhead + i) % SK_QCAP].data);
+        for (int i = 0; i < g_qlen; i++) free(g_q[(g_qhead + i) % BM_QCAP].data);
         g_qhead = 0; g_qlen = 0;
         if (!key) { free(data); atomic_store(&g_want_idr, 1); pthread_mutex_unlock(&g_mu); return; }
     }
-    sk_frame *f = &g_q[(g_qhead + g_qlen) % SK_QCAP];
-    f->data = data; f->len = len; f->capture_us = capture_us; f->encoded_us = sk_now_us(); f->key = key;
+    bm_frame *f = &g_q[(g_qhead + g_qlen) % BM_QCAP];
+    f->data = data; f->len = len; f->capture_us = capture_us; f->encoded_us = bm_now_us(); f->key = key;
     g_qlen++;
     pthread_cond_signal(&g_cv);
     pthread_mutex_unlock(&g_mu);
 }
 
-static void sk_vt_out(void *refcon, void *src, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
+static void bm_vt_out(void *refcon, void *src, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sb) {
     (void)refcon; (void)flags;
     if (status != noErr || !sb || !CMSampleBufferDataIsReady(sb)) return;
-    sk_tag *tag = (sk_tag *)src;
+    bm_tag *tag = (bm_tag *)src;
     uint64_t capture_us = tag->capture_us;
     atomic_fetch_add(&g_stat_n, 1);
     atomic_fetch_add(&g_stat_deliver_us, tag->callback_us - tag->capture_us);
-    atomic_fetch_add(&g_stat_encode_us, sk_now_us() - tag->callback_us);
+    atomic_fetch_add(&g_stat_encode_us, bm_now_us() - tag->callback_us);
     free(tag);
     int key = 1;
     CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
@@ -86,10 +86,10 @@ static void sk_vt_out(void *refcon, void *src, OSStatus status, VTEncodeInfoFlag
         p[0] = 0; p[1] = 0; p[2] = 0; p[3] = 1;
         off += 4 + (size_t)len;
     }
-    sk_push(out, n + total, capture_us, key);
+    bm_push(out, n + total, capture_us, key);
 }
 
-static void sk_encode(CVImageBufferRef pb, CMTime pts, uint64_t capture_us, int force_key) {
+static void bm_encode(CVImageBufferRef pb, CMTime pts, uint64_t capture_us, int force_key) {
     if (g_timeline > 0) pts = CMTimeMake(g_last_pts_value + 1, g_timeline);
     if (pts.value <= g_last_pts_value) pts.value = g_last_pts_value + 1;
     g_last_pts_value = pts.value;
@@ -99,16 +99,16 @@ static void sk_encode(CVImageBufferRef pb, CMTime pts, uint64_t capture_us, int 
         const void *v[] = { kCFBooleanTrue };
         props = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     }
-    sk_tag *tag = malloc(sizeof *tag);
-    tag->capture_us = capture_us; tag->callback_us = sk_now_us();
+    bm_tag *tag = malloc(sizeof *tag);
+    tag->capture_us = capture_us; tag->callback_us = bm_now_us();
     if (VTCompressionSessionEncodeFrame(g_vt, pb, pts, kCMTimeInvalid, props, tag, NULL) != noErr) free(tag);
     else if (g_flush) VTCompressionSessionCompleteFrames(g_vt, kCMTimeInvalid);
     if (props) CFRelease(props);
 }
 
-@interface SkOutput : NSObject <SCStreamOutput, SCStreamDelegate>
+@interface BmOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
-@implementation SkOutput
+@implementation BmOutput
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sb ofType:(SCStreamOutputType)type {
     if (type != SCStreamOutputTypeScreen || atomic_load(&g_stopped)) return;
     CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
@@ -120,28 +120,28 @@ static void sk_encode(CVImageBufferRef pb, CMTime pts, uint64_t capture_us, int 
     if (!pb) return;
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
     double age = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), pts));
-    uint64_t now = sk_now_us();
+    uint64_t now = bm_now_us();
     uint64_t capture_us = (age > 0 && age < 1.0) ? now - (uint64_t)(age * 1e6) : now;
     if (g_last_pb) CVBufferRelease(g_last_pb);
     g_last_pb = CVBufferRetain(pb);
-    sk_encode(pb, pts, capture_us, atomic_exchange(&g_want_idr, 0));
+    bm_encode(pb, pts, capture_us, atomic_exchange(&g_want_idr, 0));
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    fprintf(stderr, "sk: capture stopped: %s\n", error.localizedDescription.UTF8String);
+    fprintf(stderr, "bloodmoon: capture stopped: %s\n", error.localizedDescription.UTF8String);
     atomic_store(&g_stopped, 1);
     pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
 }
 @end
-static SkOutput *g_out;
+static BmOutput *g_out;
 
-static void sk_set(CFStringRef key, CFTypeRef value) {
+static void bm_set(CFStringRef key, CFTypeRef value) {
     OSStatus s = VTSessionSetProperty(g_vt, key, value);
-    if (s != noErr) fprintf(stderr, "sk: encoder property %s refused (%d)\n", CFStringGetCStringPtr(key, kCFStringEncodingUTF8) ?: "?", (int)s);
+    if (s != noErr) fprintf(stderr, "bloodmoon: encoder property %s refused (%d)\n", CFStringGetCStringPtr(key, kCFStringEncodingUTF8) ?: "?", (int)s);
 }
 
-int sk_cap_running(void) { return g_stream != nil && !atomic_load(&g_stopped); }
+int bm_cap_running(void) { return g_stream != nil && !atomic_load(&g_stopped); }
 
-int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
+int bm_cap_start(int width, int height, int fps, int bitrate_kbps) {
     @autoreleasepool {
         if (g_stream) return -5; // already running: stop first
         atomic_store(&g_stopped, 0); atomic_store(&g_want_idr, 0);
@@ -154,63 +154,63 @@ int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
             err = e; display = c.displays.firstObject; dispatch_semaphore_signal(sem);
         }];
         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0 || !display) {
-            fprintf(stderr, "sk: no display (screen recording permission?): %s\n", err.localizedDescription.UTF8String ?: "timeout");
+            fprintf(stderr, "bloodmoon: no display (screen recording permission?): %s\n", err.localizedDescription.UTF8String ?: "timeout");
             return -1;
         }
         CFMutableDictionaryRef spec = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         CFDictionarySetValue(spec, kVTVideoEncoderSpecification_EnableLowLatencyRateControl, kCFBooleanTrue);
-        int require_hw = getenv("SK_VT_HW") ? atoi(getenv("SK_VT_HW")) : 0;
+        int require_hw = getenv("BM_VT_HW") ? atoi(getenv("BM_VT_HW")) : 0;
         CFMutableDictionaryRef hw_spec = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         if (require_hw) CFDictionarySetValue(hw_spec, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanTrue);
-        g_h264 = getenv("SK_VT_CODEC") && !strcmp(getenv("SK_VT_CODEC"), "h264");
+        g_h264 = getenv("BM_VT_CODEC") && !strcmp(getenv("BM_VT_CODEC"), "h264");
         CMVideoCodecType codec = g_h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC;
         // Defaults follow what measured fastest here (and what Sunshine does on Apple silicon): standard rate
         // control on a timeline faster than the stream. The encoder paces itself to that timeline: steady-state
         // encode time was 8.0 ms at 2x, 6.8 ms at 4x and 6.0 ms at 8x. Low-latency rate control was slower still.
-        int llrc = getenv("SK_VT_LLRC") ? atoi(getenv("SK_VT_LLRC")) : 0;
-        g_flush = getenv("SK_VT_FLUSH") ? atoi(getenv("SK_VT_FLUSH")) : 0;
-        g_timeline = getenv("SK_VT_TL") ? atoi(getenv("SK_VT_TL")) : fps * 8;
-        int efr = getenv("SK_VT_EFR") ? atoi(getenv("SK_VT_EFR")) : (g_timeline > 0 ? g_timeline : fps);
-        OSStatus s = llrc ? VTCompressionSessionCreate(NULL, width, height, codec, spec, NULL, NULL, sk_vt_out, NULL, &g_vt) : -1;
+        int llrc = getenv("BM_VT_LLRC") ? atoi(getenv("BM_VT_LLRC")) : 0;
+        g_flush = getenv("BM_VT_FLUSH") ? atoi(getenv("BM_VT_FLUSH")) : 0;
+        g_timeline = getenv("BM_VT_TL") ? atoi(getenv("BM_VT_TL")) : fps * 8;
+        int efr = getenv("BM_VT_EFR") ? atoi(getenv("BM_VT_EFR")) : (g_timeline > 0 ? g_timeline : fps);
+        OSStatus s = llrc ? VTCompressionSessionCreate(NULL, width, height, codec, spec, NULL, NULL, bm_vt_out, NULL, &g_vt) : -1;
         CFRelease(spec);
         if (s != noErr) {
-            if (llrc) fprintf(stderr, "sk: low-latency rate control unavailable (%d), using the default\n", (int)s);
-            s = VTCompressionSessionCreate(NULL, width, height, codec, hw_spec, NULL, NULL, sk_vt_out, NULL, &g_vt);
+            if (llrc) fprintf(stderr, "bloodmoon: low-latency rate control unavailable (%d), using the default\n", (int)s);
+            s = VTCompressionSessionCreate(NULL, width, height, codec, hw_spec, NULL, NULL, bm_vt_out, NULL, &g_vt);
         }
-        if (s != noErr) { fprintf(stderr, "sk: encoder create failed (%d)\n", (int)s); return -2; }
+        if (s != noErr) { fprintf(stderr, "bloodmoon: encoder create failed (%d)\n", (int)s); return -2; }
         // Frames arrive slower than the timeline says, so scale the session bitrate to land on the requested one.
         int bps = bitrate_kbps * 1000 * (g_timeline > fps ? g_timeline / fps : 1), gop = 1000000, zero = 0;
         CFNumberRef nBps = CFNumberCreate(NULL, kCFNumberIntType, &bps);
         CFNumberRef nFps = CFNumberCreate(NULL, kCFNumberIntType, &efr);
         CFNumberRef nGop = CFNumberCreate(NULL, kCFNumberIntType, &gop);
         CFNumberRef nZero = CFNumberCreate(NULL, kCFNumberIntType, &zero);
-        sk_set(kVTCompressionPropertyKey_RealTime, (getenv("SK_VT_RT") && !atoi(getenv("SK_VT_RT"))) ? kCFBooleanFalse : kCFBooleanTrue);
-        if (getenv("SK_VT_PWR")) sk_set(kVTCompressionPropertyKey_MaximizePowerEfficiency, atoi(getenv("SK_VT_PWR")) ? kCFBooleanTrue : kCFBooleanFalse);
-        sk_set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-        sk_set(kVTCompressionPropertyKey_ProfileLevel, g_h264 ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel);
-        sk_set(kVTCompressionPropertyKey_AverageBitRate, nBps);
-        sk_set(kVTCompressionPropertyKey_ExpectedFrameRate, nFps);
-        sk_set(kVTCompressionPropertyKey_MaxKeyFrameInterval, nGop);
+        bm_set(kVTCompressionPropertyKey_RealTime, (getenv("BM_VT_RT") && !atoi(getenv("BM_VT_RT"))) ? kCFBooleanFalse : kCFBooleanTrue);
+        if (getenv("BM_VT_PWR")) bm_set(kVTCompressionPropertyKey_MaximizePowerEfficiency, atoi(getenv("BM_VT_PWR")) ? kCFBooleanTrue : kCFBooleanFalse);
+        bm_set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+        bm_set(kVTCompressionPropertyKey_ProfileLevel, g_h264 ? kVTProfileLevel_H264_High_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel);
+        bm_set(kVTCompressionPropertyKey_AverageBitRate, nBps);
+        bm_set(kVTCompressionPropertyKey_ExpectedFrameRate, nFps);
+        bm_set(kVTCompressionPropertyKey_MaxKeyFrameInterval, nGop);
         CFRelease(nBps); CFRelease(nFps); CFRelease(nGop); CFRelease(nZero);
-        if (getenv("SK_VT_DRL") && atoi(getenv("SK_VT_DRL"))) {
+        if (getenv("BM_VT_DRL") && atoi(getenv("BM_VT_DRL"))) {
             int64_t bytes = (int64_t)bps * 3 / 2 / 8, one = 1;
             CFNumberRef nb = CFNumberCreate(NULL, kCFNumberSInt64Type, &bytes), ns = CFNumberCreate(NULL, kCFNumberSInt64Type, &one);
             const void *lv[] = { nb, ns };
             CFArrayRef limits = CFArrayCreate(NULL, lv, 2, &kCFTypeArrayCallBacks);
-            sk_set(kVTCompressionPropertyKey_DataRateLimits, limits);
+            bm_set(kVTCompressionPropertyKey_DataRateLimits, limits);
             CFRelease(limits); CFRelease(nb); CFRelease(ns);
         }
         VTCompressionSessionPrepareToEncodeFrames(g_vt);
 
-        g_queue = dispatch_queue_create("sk.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
-        g_out = [[SkOutput alloc] init];
+        g_queue = dispatch_queue_create("bloodmoon.capture", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        g_out = [[BmOutput alloc] init];
         SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         cfg.width = width; cfg.height = height;
         // Slightly under the frame interval. At exactly 1/fps the window server suppresses frames that
         // arrive a hair early, and each suppressed frame shows up one display refresh late (the same
-        // discipline Sunshine and OBS follow). SK_CAP_EXACT=1 restores the exact interval for comparison.
-        cfg.minimumFrameInterval = getenv("SK_CAP_EXACT") ? CMTimeMake(1, fps) : CMTimeMake(9, fps * 10);
+        // discipline Sunshine and OBS follow). BM_CAP_EXACT=1 restores the exact interval for comparison.
+        cfg.minimumFrameInterval = getenv("BM_CAP_EXACT") ? CMTimeMake(1, fps) : CMTimeMake(9, fps * 10);
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         cfg.queueDepth = 8;
         cfg.showsCursor = YES;
@@ -218,20 +218,20 @@ int sk_cap_start(int width, int height, int fps, int bitrate_kbps) {
         g_stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:g_out];
         NSError *e2 = nil;
         if (![g_stream addStreamOutput:g_out type:SCStreamOutputTypeScreen sampleHandlerQueue:g_queue error:&e2]) {
-            fprintf(stderr, "sk: add output failed: %s\n", e2.localizedDescription.UTF8String);
+            fprintf(stderr, "bloodmoon: add output failed: %s\n", e2.localizedDescription.UTF8String);
             return -3;
         }
         __block NSError *e3 = nil;
         [g_stream startCaptureWithCompletionHandler:^(NSError *e) { e3 = e; dispatch_semaphore_signal(sem); }];
         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0 || e3) {
-            fprintf(stderr, "sk: start capture failed: %s\n", e3.localizedDescription.UTF8String ?: "timeout");
+            fprintf(stderr, "bloodmoon: start capture failed: %s\n", e3.localizedDescription.UTF8String ?: "timeout");
             return -4;
         }
         return 0;
     }
 }
 
-int sk_cap_next(uint8_t *buf, size_t cap, int timeout_ms, uint64_t *capture_us, uint64_t *encoded_us, int *keyframe) {
+int bm_cap_next(uint8_t *buf, size_t cap, int timeout_ms, uint64_t *capture_us, uint64_t *encoded_us, int *keyframe) {
     struct timeval tv; gettimeofday(&tv, NULL);
     struct timespec until;
     uint64_t ns = (uint64_t)tv.tv_usec * 1000ull + (uint64_t)timeout_ms * 1000000ull;
@@ -242,8 +242,8 @@ int sk_cap_next(uint8_t *buf, size_t cap, int timeout_ms, uint64_t *capture_us, 
         if (pthread_cond_timedwait(&g_cv, &g_mu, &until) != 0) break;
     }
     if (g_qlen == 0) { int st = atomic_load(&g_stopped); pthread_mutex_unlock(&g_mu); return st ? -2 : 0; }
-    sk_frame f = g_q[g_qhead];
-    g_qhead = (g_qhead + 1) % SK_QCAP; g_qlen--;
+    bm_frame f = g_q[g_qhead];
+    g_qhead = (g_qhead + 1) % BM_QCAP; g_qlen--;
     pthread_mutex_unlock(&g_mu);
     int n = -1;
     if (f.len <= cap) {
@@ -255,21 +255,21 @@ int sk_cap_next(uint8_t *buf, size_t cap, int timeout_ms, uint64_t *capture_us, 
     return n;
 }
 
-void sk_cap_request_idr(void) {
+void bm_cap_request_idr(void) {
     atomic_store(&g_want_idr, 1);
     if (!g_queue) return;
     // If the screen is static no new frame will come, so re-encode the last one shortly.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), g_queue, ^{
         if (!atomic_load(&g_want_idr) || !g_last_pb || atomic_load(&g_stopped)) return;
         atomic_store(&g_want_idr, 0);
-        sk_encode(g_last_pb, CMClockGetTime(CMClockGetHostTimeClock()), sk_now_us(), 1);
+        bm_encode(g_last_pb, CMClockGetTime(CMClockGetHostTimeClock()), bm_now_us(), 1);
     });
 }
 
-void sk_cap_stop(void) {
+void bm_cap_stop(void) {
     atomic_store(&g_stopped, 1);
     uint64_t n = atomic_load(&g_stat_n);
-    if (n) fprintf(stderr, "sk: %llu frames, display->delivered %.2fms, delivered->encoded %.2fms (avg)\n", (unsigned long long)n,
+    if (n) fprintf(stderr, "bloodmoon: %llu frames, display->delivered %.2fms, delivered->encoded %.2fms (avg)\n", (unsigned long long)n,
                    atomic_load(&g_stat_deliver_us) / 1000.0 / n, atomic_load(&g_stat_encode_us) / 1000.0 / n);
     if (g_stream) {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -280,7 +280,7 @@ void sk_cap_stop(void) {
     if (g_vt) { VTCompressionSessionInvalidate(g_vt); CFRelease(g_vt); g_vt = NULL; }
     if (g_queue) dispatch_sync(g_queue, ^{ if (g_last_pb) { CVBufferRelease(g_last_pb); g_last_pb = NULL; } });
     pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < g_qlen; i++) free(g_q[(g_qhead + i) % SK_QCAP].data);
+    for (int i = 0; i < g_qlen; i++) free(g_q[(g_qhead + i) % BM_QCAP].data);
     g_qhead = 0; g_qlen = 0;
     pthread_mutex_unlock(&g_mu);
     pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);

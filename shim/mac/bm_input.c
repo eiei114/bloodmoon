@@ -3,7 +3,7 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <string.h>
 #include <unistd.h>
-#include "../sk_shim.h"
+#include "../bm_shim.h"
 
 // USB HID keyboard usage -> macOS virtual keycode. 0xFF = no mapping.
 static const uint8_t HID_TO_MAC[256] = {
@@ -84,20 +84,20 @@ static void release_all(void) {
     g_buttons = 0;
 }
 
-int sk_input_allowed(void) { return AXIsProcessTrusted() ? 1 : 0; }
+int bm_input_allowed(void) { return AXIsProcessTrusted() ? 1 : 0; }
 
-void sk_input_apply(const uint8_t *events, size_t count) {
+void bm_input_apply(const uint8_t *events, size_t count) {
     for (size_t i = 0; i < count; i++) {
-        const uint8_t *e = events + i * SK_INPUT_EVENT_SIZE;
+        const uint8_t *e = events + i * BM_INPUT_EVENT_SIZE;
         uint8_t kind = e[0], a = e[1];
         uint16_t code = (uint16_t)(e[2] | (e[3] << 8));
         int32_t x, y;
         memcpy(&x, e + 4, 4); memcpy(&y, e + 8, 4);
         switch (kind) {
-        case SK_IN_KEY:
+        case BM_IN_KEY:
             post_key(code, a);
             break;
-        case SK_IN_MOVE: {
+        case BM_IN_MOVE: {
             g_pos = to_point(x, y);
             CGEventType t = kCGEventMouseMoved; CGMouseButton b = kCGMouseButtonLeft;
             if (g_buttons & 1) t = kCGEventLeftMouseDragged;
@@ -106,7 +106,7 @@ void sk_input_apply(const uint8_t *events, size_t count) {
             post_mouse(t, b, 0);
             break;
         }
-        case SK_IN_BUTTON: {
+        case BM_IN_BUTTON: {
             g_pos = to_point(x, y);
             int down = code ? 1 : 0, bit = a == 1 ? 1 : (a == 3 ? 2 : 4);
             CGMouseButton b = a == 1 ? kCGMouseButtonLeft : (a == 3 ? kCGMouseButtonRight : kCGMouseButtonCenter);
@@ -114,7 +114,7 @@ void sk_input_apply(const uint8_t *events, size_t count) {
                           : a == 3 ? (down ? kCGEventRightMouseDown : kCGEventRightMouseUp)
                                    : (down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp);
             if (down) {
-                uint64_t now = sk_mono_us();
+                uint64_t now = bm_mono_us();
                 double dx = g_pos.x - g_last_click_pos.x, dy = g_pos.y - g_last_click_pos.y;
                 g_click_count = (now - g_last_click_us < 400000 && dx * dx + dy * dy < 25.0) ? g_click_count + 1 : 1;
                 g_last_click_us = now; g_last_click_pos = g_pos;
@@ -125,12 +125,12 @@ void sk_input_apply(const uint8_t *events, size_t count) {
             post_mouse(t, b, g_click_count > 0 ? g_click_count : 1);
             break;
         }
-        case SK_IN_WHEEL: {
+        case BM_IN_WHEEL: {
             CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, y, x);
             if (ev) { CGEventSetFlags(ev, flags_for(held_mods())); CGEventPost(kCGHIDEventTap, ev); CFRelease(ev); }
             break;
         }
-        case SK_IN_RELEASE_ALL:
+        case BM_IN_RELEASE_ALL:
             release_all();
             break;
         default:
@@ -139,9 +139,9 @@ void sk_input_apply(const uint8_t *events, size_t count) {
     }
 }
 
-void sk_input_release_all(void) { release_all(); }
+void bm_input_release_all(void) { release_all(); }
 
-int sk_display_size(int *width, int *height) {
+int bm_display_size(int *width, int *height) {
     CGDirectDisplayID d = CGMainDisplayID();
     *width = (int)CGDisplayPixelsWide(d);
     *height = (int)CGDisplayPixelsHigh(d);
@@ -154,7 +154,7 @@ int sk_display_size(int *width, int *height) {
     return 0;
 }
 
-int sk_hostname(uint8_t *buf, size_t cap) {
+int bm_hostname(uint8_t *buf, size_t cap) {
     char name[256];
     if (gethostname(name, sizeof name) != 0) return 0;
     name[sizeof name - 1] = 0;

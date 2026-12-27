@@ -1,4 +1,4 @@
-namespace skview
+namespace bmview
 
 // Datagram framing, key loading and command-line helpers. The wire format is in PROTOCOL.md.
 
@@ -20,12 +20,12 @@ pub const INPUT_WINDOW: u64 = 16
 
 /// The C core shared by every program here: crypto, clocks and the process hand-over.
 pub extern service Core {
-    fn seal(@ptr key: [u8], @ptr hdr: [u8], plain: [u8], @ptr mut out: [u8]) = "sk_seal"
-    fn open(@ptr key: [u8], @ptr hdr: [u8], input: [u8], @ptr mut out: [u8]) -> i32 = "sk_open"
-    fn now_us() -> u64 = "sk_now_us"
-    fn mono_us() -> u64 = "sk_mono_us"
-    fn random(mut buf: [u8]) -> i32 = "sk_random"
-    fn exec(path: [u8], args: [u8]) -> i32 = "sk_exec"
+    fn seal(@ptr key: [u8], @ptr hdr: [u8], plain: [u8], @ptr mut out: [u8]) = "bm_seal"
+    fn open(@ptr key: [u8], @ptr hdr: [u8], input: [u8], @ptr mut out: [u8]) -> i32 = "bm_open"
+    fn now_us() -> u64 = "bm_now_us"
+    fn mono_us() -> u64 = "bm_mono_us"
+    fn random(mut buf: [u8]) -> i32 = "bm_random"
+    fn exec(path: [u8], args: [u8]) -> i32 = "bm_exec"
 }
 
 pub fn get_u16(d: [u8], at: u64) -> u64 {

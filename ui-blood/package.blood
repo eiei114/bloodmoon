@@ -1,15 +1,15 @@
-/// `skui`: the sakusaku launcher window (PC list, app list, settings), built on `ui`.
-/// Lives in the sakusaku-stream repository as ui-blood/ and is copied into a Blood checkout's
+/// `bmui`: the bloodmoon launcher window (PC list, app list, settings), built on `ui`.
+/// Lives in the bloodmoon repository as ui-blood/ and is copied into a Blood checkout's
 /// apps/ folder to build (tools/build-ui-blood.sh), because `ui` on Linux only builds inside the workspace.
 Package {
-    name: "skui"
+    name: "bmui"
     src: "."
-    entry: "skui.main"
+    entry: "bmui.main"
     deps: [Dep { name: "ui", allow_ffi: true }]
     caps: [.Fs, .Env, .Stdio, .Process]
     ffi: Ffi {
-        symbols: ["sk_*"]
-        macos: Link { libs: ["skcore"], lib_dirs: ["vendor/lib"] }
-        linux: Link { libs: ["skcore"], lib_dirs: ["vendor/lib"] }
+        symbols: ["bm_*"]
+        macos: Link { libs: ["bmcore"], lib_dirs: ["vendor/lib"] }
+        linux: Link { libs: ["bmcore"], lib_dirs: ["vendor/lib"] }
     }
 }

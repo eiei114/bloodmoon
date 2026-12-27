@@ -1,0 +1,5 @@
+#!/bin/sh
+# A C compiler for building Blood's pkg/ui on Linux: clang that finds wgpu-native v29 unpacked in
+# ~/.local/wgpu-native (or in $WGPU_NATIVE). tools/build-ui-blood.sh uses it as BLOOD_CC.
+prefix="${WGPU_NATIVE:-$HOME/.local/wgpu-native}"
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"

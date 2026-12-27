@@ -1,6 +1,6 @@
-namespace skview
+namespace bmview
 
-// sk-view in Blood: the stream window. Ported from core/src/bin/sk_view.rs, with one change in shape:
+// bloodmoon-view in Blood: the stream window. Ported from core/src/bin/bm_view.rs, with one change in shape:
 // there is no network thread. One thread sleeps until the socket or the window has something, then
 // handles both, so a decoded picture goes to the screen without a hand-over between threads.
 
@@ -104,7 +104,7 @@ priv fn finish(args: Vec<str>, code: u8) -> u8 needs { Core, std.sys.Stdio } {
     let back = arg(args, "--return", "")
     if back.len() > 0 {
         let packed = std.bytes.Bytes.with_capacity(128)
-        packed.push_str("sakusaku")
+        packed.push_str("bloodmoon")
         packed.push_byte(0u8)
         packed.push_str("--back")
         packed.push_byte(0u8)
@@ -128,8 +128,8 @@ priv fn stream(args: Vec<str>, key: Vec<u8>, host: std.sys.SocketAddr) -> u8
     let sock = std.sys.dial_udp(host)?
     defer std.sys.Net.close_quiet(move sock)
     std.sys.Net.set_nonblocking(sock, true)?
-    let win = Window.open(window.0.to_i32(), window.1.to_i32(), arg(args, "--title", "sakusaku"), flag(args, "--fullscreen"), (std.os.env("SK_NO_HIDPI") ?? "") == "")?
-    let dec = Decoder.open(arg(args, "--decoder", "vaapi") == "vaapi", (std.os.env("SK_NO_ZERO_COPY") ?? "") == "")?
+    let win = Window.open(window.0.to_i32(), window.1.to_i32(), arg(args, "--title", "bloodmoon"), flag(args, "--fullscreen"), (std.os.env("BLOODMOON_NO_HIDPI") ?? "") == "")?
+    let dec = Decoder.open(arg(args, "--decoder", "vaapi") == "vaapi", (std.os.env("BLOODMOON_NO_ZERO_COPY") ?? "") == "")?
     // Sound is optional: without an output device the stream still shows. Compressed sound is asked
     // for when the decoder is there (--pcm: ask for it as it is).
     let sound = Sound.open(!flag(args, "--no-audio"), std.num.parse_u64(arg(args, "--audio-cushion", "15")) ?? 15)
@@ -155,7 +155,7 @@ priv fn stream(args: Vec<str>, key: Vec<u8>, host: std.sys.SocketAddr) -> u8
     let msg: Vec<u8> = Vec.filled<u8>(8 + INPUT_WINDOW * EVENT, 0u8)
     let empty: Vec<u8> = Vec.new<u8>()
     let hello: Vec<u8> = Vec.filled<u8>(28, 0u8)
-    hello.copy_from_slice(0, b"SAKUSAKU", 0, 8)
+    hello.copy_from_slice(0, b"BM_HELLO", 0, 8)
     hello.put_u16_le(16, size.0.to_u16())
     hello.put_u16_le(18, size.1.to_u16())
     hello.put_u16_le(20, fps.to_u16())
@@ -347,14 +347,18 @@ pub fn main() -> u8 {
         provide { EglCall } {
             let args = std.os.args()
             let home = std.os.env("HOME") ?? ""
-            let key_path = arg(args, "--key", "$home/.config/sakusaku/key")
+            let key_path = arg(args, "--key", "$home/.config/bloodmoon/key")
             let key = try { load_key(key_path)? } catch {
                 std.sys.IoError { .. } | std.Malformed { .. } => {
                     std.sys.Stdio.eprintln("$key_path: missing, or not 64 hex characters")
                     return finish(args, 2u8)
                 }
             }
-            let host = arg(args, "--host", "192.168.0.16:47810")
+            let host = arg(args, "--host", "")
+            if host.len() == 0 {
+                std.sys.Stdio.eprintln("usage: bloodmoon-view --host ADDRESS[:PORT] [--size WxH] [--fps N] [--kbps N] [--fullscreen] [--no-audio] [--mute-host] [--stats]")
+                return finish(args, 2u8)
+            }
             if !host.contains(":") { host.push(":47810") }
             // A name instead of numbers: the first IPv4 address the system's resolver gives for it.
             let colon = host.find(":") ?? host.len()
@@ -380,7 +384,7 @@ pub fn main() -> u8 {
                     1u8
                 }
                 GlueError { what } => {
-                    std.sys.Stdio.eprintln("sk-view: $what")
+                    std.sys.Stdio.eprintln("bloodmoon-view: $what")
                     1u8
                 }
             }

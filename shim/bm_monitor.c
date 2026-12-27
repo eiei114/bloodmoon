@@ -11,17 +11,17 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include "sk_shim.h"
+#include "bm_shim.h"
 
-#define SK_SLOTS 32
+#define BM_SLOTS 32
 static int g_fd = -1;
 static uint8_t g_key[32];
 static uint32_t g_session;
 static uint64_t g_counter;
-static uint64_t g_nonce[SK_SLOTS];
-static struct sockaddr_in g_addr[SK_SLOTS];
-static char g_addr_text[SK_SLOTS][128];
-static int g_addr_ok[SK_SLOTS];
+static uint64_t g_nonce[BM_SLOTS];
+static struct sockaddr_in g_addr[BM_SLOTS];
+static char g_addr_text[BM_SLOTS][128];
+static int g_addr_ok[BM_SLOTS];
 
 static int hexval(int c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -30,13 +30,13 @@ static int hexval(int c) {
     return -1;
 }
 
-int sk_mon_open(const uint8_t *key_path_bytes, size_t key_path_len) {
+int bm_mon_open(const uint8_t *key_path_bytes, size_t key_path_len) {
     char path[512], given[512];
     snprintf(given, sizeof given, "%.*s", (int)key_path_len, (const char *)key_path_bytes);
     const char *key_path = given;
     if (!key_path[0]) {
         const char *home = getenv("HOME");
-        snprintf(path, sizeof path, "%s/.config/sakusaku/key", home ? home : "");
+        snprintf(path, sizeof path, "%s/.config/bloodmoon/key", home ? home : "");
         key_path = path;
     }
     FILE *f = fopen(key_path, "r");
@@ -56,7 +56,7 @@ int sk_mon_open(const uint8_t *key_path_bytes, size_t key_path_len) {
     fcntl(g_fd, F_SETFL, fcntl(g_fd, F_GETFL, 0) | O_NONBLOCK);
     fcntl(g_fd, F_SETFD, FD_CLOEXEC);
     uint8_t r[4];
-    if (sk_random(r, 4) != 0) return -4;
+    if (bm_random(r, 4) != 0) return -4;
     memcpy(&g_session, r, 4);
     g_counter = 0;
     return 0;
@@ -82,21 +82,21 @@ static int resolve(const char *text, struct sockaddr_in *out) {
     return 0;
 }
 
-void sk_mon_ping(int slot, const uint8_t *host_bytes, size_t host_len) {
+void bm_mon_ping(int slot, const uint8_t *host_bytes, size_t host_len) {
     char host_port[128];
     snprintf(host_port, sizeof host_port, "%.*s", (int)host_len, (const char *)host_bytes);
-    if (g_fd < 0 || slot < 0 || slot >= SK_SLOTS) return;
+    if (g_fd < 0 || slot < 0 || slot >= BM_SLOTS) return;
     if (strncmp(g_addr_text[slot], host_port, sizeof g_addr_text[slot]) != 0) {
         snprintf(g_addr_text[slot], sizeof g_addr_text[slot], "%s", host_port);
         g_addr_ok[slot] = resolve(host_port, &g_addr[slot]) == 0;
     }
     if (!g_addr_ok[slot]) return;
     uint8_t r[8];
-    sk_random(r, 8);
+    bm_random(r, 8);
     memcpy(&g_nonce[slot], r, 8);
     uint8_t plain[24], hdr[16] = {0}, out[16 + 24 + 16];
-    uint64_t now = sk_now_us();
-    memcpy(plain, "SKPING__", 8);
+    uint64_t now = bm_now_us();
+    memcpy(plain, "BM_PING_", 8);
     memcpy(plain + 8, &now, 8);
     memcpy(plain + 16, &g_nonce[slot], 8);
     g_counter++;
@@ -104,12 +104,12 @@ void sk_mon_ping(int slot, const uint8_t *host_bytes, size_t host_len) {
     memcpy(hdr + 4, &g_session, 4);
     memcpy(hdr + 8, &g_counter, 8);
     memcpy(out, hdr, 16);
-    sk_seal(g_key, hdr, plain, 24, out + 16);
+    bm_seal(g_key, hdr, plain, 24, out + 16);
     sendto(g_fd, out, sizeof out, 0, (struct sockaddr *)&g_addr[slot], sizeof g_addr[slot]);
 }
 
-int sk_mon_poll(uint8_t *out, size_t cap_bytes) {
-    size_t cap_records = cap_bytes / SK_MON_RECORD_SIZE;
+int bm_mon_poll(uint8_t *out, size_t cap_bytes) {
+    size_t cap_records = cap_bytes / BM_MON_RECORD_SIZE;
     if (g_fd < 0) return 0;
     int n = 0;
     uint8_t in[512], plain[512];
@@ -117,16 +117,16 @@ int sk_mon_poll(uint8_t *out, size_t cap_bytes) {
         ssize_t got = recv(g_fd, in, sizeof in, 0);
         if (got <= 0) break;
         if (got < 16 + 22 + 16 || in[0] != 6 || in[1] != 0) continue;
-        if (sk_open(g_key, in, in + 16, (size_t)got - 16, plain) != 0) continue;
+        if (bm_open(g_key, in, in + 16, (size_t)got - 16, plain) != 0) continue;
         size_t len = (size_t)got - 32;
-        if (memcmp(plain, "SKPONG__", 8) != 0) continue;
+        if (memcmp(plain, "BM_PONG_", 8) != 0) continue;
         uint64_t nonce;
         memcpy(&nonce, plain + 8, 8);
         int slot = -1;
-        for (int i = 0; i < SK_SLOTS; i++) if (g_nonce[i] == nonce && nonce != 0) { slot = i; break; }
+        for (int i = 0; i < BM_SLOTS; i++) if (g_nonce[i] == nonce && nonce != 0) { slot = i; break; }
         if (slot < 0) continue;
-        uint8_t *rec = out + (size_t)n * SK_MON_RECORD_SIZE;
-        memset(rec, 0, SK_MON_RECORD_SIZE);
+        uint8_t *rec = out + (size_t)n * BM_MON_RECORD_SIZE;
+        memset(rec, 0, BM_MON_RECORD_SIZE);
         rec[0] = (uint8_t)slot;
         rec[1] = plain[20];
         memcpy(rec + 2, plain + 16, 4);
@@ -140,7 +140,7 @@ int sk_mon_poll(uint8_t *out, size_t cap_bytes) {
     return n;
 }
 
-int sk_exec(const uint8_t *path_bytes, size_t path_len, const uint8_t *args, size_t len) {
+int bm_exec(const uint8_t *path_bytes, size_t path_len, const uint8_t *args, size_t len) {
     char path[1024];
     snprintf(path, sizeof path, "%.*s", (int)path_len, (const char *)path_bytes);
     char *argv[64];
@@ -155,4 +155,4 @@ int sk_exec(const uint8_t *path_bytes, size_t path_len, const uint8_t *args, siz
     return -errno;
 }
 
-void sk_sleep_ms(int ms) { if (ms > 0) usleep((useconds_t)ms * 1000); }
+void bm_sleep_ms(int ms) { if (ms > 0) usleep((useconds_t)ms * 1000); }

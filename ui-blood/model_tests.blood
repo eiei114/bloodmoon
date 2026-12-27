@@ -1,4 +1,4 @@
-namespace skui
+namespace bmui
 
 // The same six cases the Rust + gpui version had (it is gone from the tree; see the history).
 
@@ -94,7 +94,7 @@ test "viewer arguments" {
     s.mode_ix = 1
     let a = launch_args(s, "/bin/launcher")
     let joined = std.text.join(a, " ")
-    assert joined.starts_with("sk-view --host 192.168.0.16 --title Mac (LAN) - sakusaku --size 1920x1248 --window 1024x665 --fps 60 --kbps 10000 --decoder vaapi --fullscreen")
+    assert joined.starts_with("bloodmoon-view --host 192.168.0.16 --title Mac (LAN) - bloodmoon --size 1920x1248 --window 1024x665 --fps 60 --kbps 10000 --decoder vaapi --fullscreen")
     assert joined.ends_with("--return /bin/launcher --return-arg 0")
     // Sound is on unless switched off.
     assert !joined.contains("--no-audio")

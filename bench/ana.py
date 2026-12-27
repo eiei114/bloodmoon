@@ -1,6 +1,6 @@
 # usage: ana.py <name> <offset_seconds>   (offset = viewer clock - sender clock)
 import json, sys, statistics as st
-name = sys.argv[1]; off = float(sys.argv[2]); d = sys.argv[3] if len(sys.argv) > 3 else '/tmp/sk-bench'
+name = sys.argv[1]; off = float(sys.argv[2]); d = sys.argv[3] if len(sys.argv) > 3 else '/tmp/bm-bench'
 flips = [(float(a) + off, int(b)) for a, b in (l.split() for l in open('%s/flip-%s.log' % (d, name)) if l.strip())]
 raw = open('%s/poll-%s.txt' % (d, name)).read().strip().splitlines()
 js = [l for l in raw if l.startswith('{')]
