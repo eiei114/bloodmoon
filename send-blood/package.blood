@@ -1,5 +1,5 @@
-/// `sksend`: the sakusaku sender for macOS in Blood (screen capture, HEVC encode, keyboard and mouse
-/// injection, and the stream protocol). Round 2 of rewriting the sender: ported from
+/// `sksend`: the sakusaku sender for macOS in Blood (screen capture, HEVC encode, the system's sound
+/// from a Core Audio tap as Opus, keyboard and mouse injection, and the stream protocol). Round 2 of rewriting the sender: ported from
 /// core/src/glue_mac.rs and core/src/bin/sk_send.rs. Build with tools/build-send-blood.sh.
 Package {
     name: "sksend"
@@ -9,13 +9,14 @@ Package {
         symbols: [
             "sk_*", "sks_*", "objc_*", "sel_*", "class_*", "object_*", "dispatch_*",
             "CF*", "kCF*", "CM*", "kCM*", "VT*", "kVT*", "CG*", "AXIsProcessTrusted", "SCStreamFrameInfoStatus",
-            "_NSConcreteStackBlock", "calloc", "free", "memcpy", "socket", "bind", "recvfrom", "sendto", "poll",
+            "_NSConcreteStackBlock", "calloc", "free", "memcpy", "memmove", "socket", "bind", "recvfrom", "sendto", "poll",
+            "Audio*", "opus_*", "AXIsProcessTrustedWithOptions", "kAXTrustedCheckOptionPrompt", "system", "time", "localtime_r",
             "gethostname", "clock_gettime_nsec_np", "@indirect",
         ]
         macos: Link {
-            libs: ["skcore"]
+            libs: ["skcore", "opus"]
             lib_dirs: ["vendor/lib"]
-            frameworks: ["ApplicationServices", "Foundation", "ScreenCaptureKit", "VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation"]
+            frameworks: ["ApplicationServices", "Foundation", "ScreenCaptureKit", "VideoToolbox", "CoreMedia", "CoreVideo", "CoreFoundation", "CoreAudio"]
         }
     }
 }

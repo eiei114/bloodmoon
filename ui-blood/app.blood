@@ -51,7 +51,7 @@ priv fn read_answers() -> Vec<Answer> needs { Core } {
 
 /// Replaces this process with the viewer. Returns only when that failed, with the reason.
 priv fn launch(s: State, sh: Shell) -> str needs { Core, std.sys.Env } {
-    let viewer = std.os.env("SAKUSAKU_VIEW") ?? "${sh.home}/Projects/sakusaku-stream/core/sk-view"
+    let viewer = std.os.env("SAKUSAKU_VIEW") ?? "${sh.home}/Projects/sakusaku-stream/view-blood/bin/sk-view"
     let argv = launch_args(s, sh.self_path)
     if argv.len() == 0 { return "No PC selected" }
     let packed = std.bytes.Bytes.with_capacity(512)

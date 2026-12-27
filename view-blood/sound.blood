@@ -1,0 +1,145 @@
+namespace skview
+
+// The sound. What the sender plays arrives as 48 kHz stereo, a few milliseconds per datagram, either
+// as 16-bit samples or as Opus, and goes to the default output through SDL. Ported from the sound
+// parts of core/src/glue_linux.rs and core/src/bin/sk_view.rs.
+//
+// How much is still queued when a datagram arrives is the cushion against late datagrams, and it is
+// all delay: it starts small, grows when datagrams do come late, shrinks again when they stop doing
+// so, and whatever the queue holds beyond it is cut away.
+
+pub const T_AUDIO: u8 = 8u8
+pub const AUDIO_HDR: u64 = 16
+pub const AUDIO_PCM: u8 = 0u8
+pub const AUDIO_OPUS: u8 = 1u8
+/// Room for the longest Opus packet there is (120 ms), in frames.
+pub const OPUS_MAX_FRAMES: u64 = 5760
+
+/// Bytes per millisecond of sound.
+const AUDIO_MS: u64 = 192
+const CUSHION_MAX: u64 = 15360
+const CUSHION_STEP: u64 = 960
+const NEVER: u64 = 0xffffffffffffffff
+
+pub extern service SdlAudio {
+    fn init_sub_system(flags: u32) -> u8 = "SDL_InitSubSystem"
+    fn set_hint(name: std.ffi.CStr, value: std.ffi.CStr) -> u8 = "SDL_SetHint"
+    fn open_stream(device: u32, @ptr spec: [i32], callback: u64, userdata: u64) -> u64 = "SDL_OpenAudioDeviceStream"
+    fn resume(stream: u64) -> u8 = "SDL_ResumeAudioStreamDevice"
+    fn put(stream: u64, @ptr data: [u8], len: i32) -> u8 = "SDL_PutAudioStreamData"
+    fn queued(stream: u64) -> i32 = "SDL_GetAudioStreamQueued"
+    fn clear(stream: u64) -> u8 = "SDL_ClearAudioStream"
+    fn destroy(stream: u64) = "SDL_DestroyAudioStream"
+}
+
+/// libopus. The decoder writes 16-bit samples, left and right alternating: here they are the bytes
+/// SDL takes. A packet of None asks it to make up a packet that never arrived.
+pub extern service Opus {
+    fn decoder_create(rate: i32, channels: i32, mut error: i32) -> u64 = "opus_decoder_create"
+    fn decoder_init(decoder: u64, rate: i32, channels: i32) -> i32 = "opus_decoder_init"
+    fn decode(decoder: u64, @ptr packet: Option<[u8]>, len: i32, @ptr mut pcm: [u8], frames: i32, fec: i32) -> i32 = "opus_decode"
+    fn decoder_destroy(decoder: u64) = "opus_decoder_destroy"
+}
+
+pub struct Sound {
+    /// The SDL stream, 0 when there is no sound.
+    stream: u64
+    silence: Vec<u8>
+    /// The smallest cushion (what was asked for) and the one in use now, in bytes.
+    floor: u64
+    cushion: u64
+    /// The lowest queue seen on arrival and the bytes that arrived, in the current stretch of two seconds of sound.
+    low: u64 = 0xffffffffffffffff
+    seen: u64 = 0
+    /// Bytes of sound since a datagram last came late, and how many of them it takes before a smaller
+    /// cushion is tried again: a minute at first, twice as long after every late datagram (up to 16 minutes).
+    calm: u64 = 0
+    patience: u64 = 11520000
+    /// Bytes of arriving sound still to be left out, to shorten a queue that is longer than the cushion.
+    skip: u64 = 0
+    /// Since the last report: datagrams, the sum of the queue seen on arrival, late ones, times shortened.
+    st_count: u64 = 0
+    st_queued: u64 = 0
+    st_late: u64 = 0
+    st_shortened: u64 = 0
+}
+
+/// Opens the default output. `cushion_ms` is the smallest cushion. Without an output the stream is 0
+/// and the picture still shows.
+pub fn Sound.open(wanted: bool, cushion_ms: u64) -> Sound needs { SdlAudio, std.sys.Stdio } {
+    let floor = std.num.min(cushion_ms, 80) * AUDIO_MS
+    let stream: u64 = 0
+    if wanted {
+        // A small device buffer: the default adds about 20 ms.
+        let _ = SdlAudio.set_hint(c"SDL_AUDIO_DEVICE_SAMPLE_FRAMES", c"256")
+        if SdlAudio.init_sub_system(SDL_INIT_AUDIO.to_u32()) != 0u8 {
+            let spec: Vec<i32> = Vec.with_capacity<i32>(3)
+            spec.push(SDL_AUDIO_S16LE.to_i32())
+            spec.push(2)
+            spec.push(48000)
+            stream = SdlAudio.open_stream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK.to_u32(), spec, 0, 0)
+        }
+        if stream == 0 { std.sys.Stdio.eprintln("sk-view: no sound output, the stream stays silent") } else { let _ = SdlAudio.resume(stream) }
+    }
+    Sound { stream, silence: Vec.filled<u8>(CUSHION_MAX, 0u8), floor, cushion: floor }
+}
+
+/// Queues samples (16-bit little-endian, left and right alternating). `follows` says that they
+/// continue the datagram before without a gap: then an empty queue means they came late, and not
+/// that the Mac was silent in between.
+pub fn Sound.push(mut s: Sound, pcm: [u8], follows: bool) needs { SdlAudio } {
+    let got = SdlAudio.queued(s.stream)
+    let queued: u64 = if got > 0 { got.to_u64() } else { 0 }
+    if queued > s.cushion + 150 * AUDIO_MS {
+        // A stall on this side: what piled up is old.
+        let _ = SdlAudio.clear(s.stream)
+        queued = 0
+        s.st_shortened = s.st_shortened + 1
+    } else if queued == 0 && follows {
+        s.st_late = s.st_late + 1
+        if s.calm < s.patience { s.patience = std.num.min(s.patience * 2, 960000 * AUDIO_MS) }
+        s.calm = 0
+        s.cushion = std.num.min(s.cushion + CUSHION_STEP, CUSHION_MAX)
+    }
+    if queued == 0 {
+        if s.cushion > 0 { let _ = SdlAudio.put(s.stream, s.silence[0..s.cushion], s.cushion.to_i32()) }
+        s.low = NEVER
+        s.seen = 0
+        s.skip = 0
+    } else {
+        s.low = std.num.min(s.low, queued)
+        s.seen = s.seen + pcm.len()
+        s.calm = s.calm + pcm.len()
+        if s.seen >= 2000 * AUDIO_MS {
+            // In two seconds the queue never went below `low`: what is above the cushion is only delay.
+            if s.low > s.cushion + CUSHION_STEP {
+                s.skip = s.low - s.cushion
+                s.st_shortened = s.st_shortened + 1
+            }
+            s.low = NEVER
+            s.seen = 0
+        }
+        if s.calm >= s.patience {
+            // Long enough without a late datagram: try a smaller cushion again.
+            s.calm = 0
+            s.cushion = if s.cushion > s.floor + CUSHION_STEP { s.cushion - CUSHION_STEP } else { s.floor }
+        }
+    }
+    s.st_count = s.st_count + 1
+    s.st_queued = s.st_queued + queued
+    // Shortening: the front of what arrives is left out, down to a part of a datagram.
+    let cut = (std.num.min(s.skip, pcm.len()) / 4) * 4
+    s.skip = s.skip - cut
+    if cut >= pcm.len() { return }
+    let _ = SdlAudio.put(s.stream, pcm[cut..pcm.len()], (pcm.len() - cut).to_i32())
+}
+
+pub fn Sound.close(mut s: Sound) needs { SdlAudio } {
+    if s.stream != 0 { SdlAudio.destroy(s.stream) }
+    s.stream = 0
+}
+
+/// True when two times in microseconds are less than `within` apart.
+pub fn near(a: u64, b: u64, within: u64) -> bool {
+    (if a > b { a - b } else { b - a }) < within
+}

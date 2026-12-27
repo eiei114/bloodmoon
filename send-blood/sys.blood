@@ -16,6 +16,10 @@ pub extern service Sys {
     fn calloc(count: u64, size: u64) -> u64 = "calloc"
     fn free(p: u64) = "free"
     fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn memmove(dst: u64, src: u64, n: u64) -> u64 = "memmove"
+    fn system(command: std.ffi.CStr) -> i32 = "system"
+    fn time(out: u64) -> i64 = "time"
+    fn localtime(time: u64, out: u64) -> u64 = "localtime_r"
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
     fn bind(fd: i32, addr: u64, len: u32) -> i32 = "bind"
     fn recvfrom(fd: i32, buf: u64, len: u64, flags: i32, addr: u64, addr_len: u64) -> i64 = "recvfrom"
@@ -106,7 +110,31 @@ pub extern service Sys {
     fn event_set_field(event: u64, field: u32, value: i64) = "CGEventSetIntegerValueField"
     fn event_set_flags(event: u64, flags: u64) = "CGEventSetFlags"
     fn event_post(tap: u32, event: u64) = "CGEventPost"
+    fn screen_allowed() -> u8 = "CGPreflightScreenCaptureAccess"
+    fn screen_request() -> u8 = "CGRequestScreenCaptureAccess"
+    fn input_trusted_ask(options: u64) -> u8 = "AXIsProcessTrustedWithOptions"
+    @c_symbol("kAXTrustedCheckOptionPrompt") fn key_ax_prompt() -> std.ffi.Ptr<u64>
+    // Core Audio: a tap on what the system plays, read through a device of this process
+    fn tap_create(description: u64, tap: u64) -> i32 = "AudioHardwareCreateProcessTap"
+    fn tap_destroy(tap: u32) -> i32 = "AudioHardwareDestroyProcessTap"
+    fn aggregate_create(description: u64, device: u64) -> i32 = "AudioHardwareCreateAggregateDevice"
+    fn aggregate_destroy(device: u32) -> i32 = "AudioHardwareDestroyAggregateDevice"
+    fn io_create(device: u32, io: u64, client: u64, id: u64) -> i32 = "AudioDeviceCreateIOProcID"
+    fn io_destroy(device: u32, id: u64) -> i32 = "AudioDeviceDestroyIOProcID"
+    fn device_start(device: u32, id: u64) -> i32 = "AudioDeviceStart"
+    fn device_stop(device: u32, id: u64) -> i32 = "AudioDeviceStop"
+    fn audio_get(object: u32, address: u64, qualifier_size: u32, qualifier: u64, size: u64, data: u64) -> i32 = "AudioObjectGetPropertyData"
+    fn audio_set(object: u32, address: u64, qualifier_size: u32, qualifier: u64, size: u32, data: u64) -> i32 = "AudioObjectSetPropertyData"
+    fn host_time() -> u64 = "AudioGetCurrentHostTime"
+    fn host_to_nanos(host: u64) -> u64 = "AudioConvertHostTimeToNanos"
+    // libopus. opus_encoder_ctl takes its value as a variable argument, and on arm64 macOS those travel
+    // on the stack: six unused parameters fill the registers so that the value lands there.
+    fn opus_create(rate: i32, channels: i32, application: i32, error: u64) -> u64 = "opus_encoder_create"
+    fn opus_encode(encoder: u64, pcm: u64, frames: i32, out: u64, room: i32) -> i32 = "opus_encode"
+    fn opus_plain(encoder: u64, request: i32) -> i32 = "opus_encoder_ctl"
+    fn opus_set(encoder: u64, request: i32, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64, value: u64) -> i32 = "opus_encoder_ctl"
     // the addresses of this program's own callbacks
+    @c_symbol("sks_tap_io") fn tap_io_fn() -> std.ffi.CFn<fn(u32, u64, u64, u64, u64, u64, u64) -> i32>
     @c_symbol("sks_did_output") fn did_output_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, i64) -> ()>
     @c_symbol("sks_did_stop") fn did_stop_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
     @c_symbol("sks_encoded") fn encoded_fn() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64) -> ()>
@@ -119,7 +147,11 @@ pub extern service Sys {
 /// objc_msgSend in the argument shapes the capture setup needs, called through its address.
 pub extern service Msg {
     @indirect fn get(fp: u64, obj: u64, sel: u64) -> u64
+    @indirect fn get1(fp: u64, obj: u64, sel: u64, a: u64) -> u64
     @indirect fn get2(fp: u64, obj: u64, sel: u64, a: u64, b: u64) -> u64
+    @indirect fn put2(fp: u64, obj: u64, sel: u64, a: u64, b: u64)
+    @indirect fn text(fp: u64, cls: u64, sel: u64, text: std.ffi.CStr) -> u64
+    @indirect fn get_bool(fp: u64, cls: u64, sel: u64, v: u8) -> u64
     @indirect fn get3(fp: u64, obj: u64, sel: u64, a: u64, b: u64, c: u64) -> u64
     @indirect fn set_u64(fp: u64, obj: u64, sel: u64, v: u64)
     @indirect fn set_u32(fp: u64, obj: u64, sel: u64, v: u32)

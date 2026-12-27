@@ -1,0 +1,275 @@
+namespace sksend
+
+// The sound. Everything the system plays is read from a Core Audio tap, 10 ms at a time, and sent as
+// Opus (or as 16-bit samples when the viewer did not ask for Opus). Ported from the sound parts of
+// core/src/glue_mac.rs and core/src/bin/sk_send.rs. Like the video path, the callback runs on a thread
+// Blood did not start, so all it touches is the stream block and plain buffers.
+
+pub const S_SOUND: u64 = 400       // 1 while the tap is being read
+pub const S_SOUND_OPUS: u64 = 408  // 1 = send Opus, 0 = send the samples as they are
+pub const S_TAP: u64 = 416         // u32 tap
+pub const S_TAP_DEVICE: u64 = 420  // u32 device the tap is read through
+pub const S_TAP_IO: u64 = 424      // the registered callback
+pub const S_TAP_MUTED: u64 = 432   // 1 while the Mac itself is kept silent
+pub const S_ENC: u64 = 440         // Opus encoder (0 = none)
+pub const S_PCM: u64 = 448         // address: the block as 16-bit samples, left and right alternating
+pub const S_WAIT: u64 = 456        // address: the samples that wait for a whole Opus frame
+pub const S_WAIT_LEN: u64 = 464    // how many frames wait
+pub const S_WAIT_US: u64 = 472     // when the first of them was played
+pub const S_NEXT_US: u64 = 480     // when the block after the newest one is due
+pub const S_QUIET: u64 = 488       // frames of silence sent since the last sound
+pub const S_A_SEQ: u64 = 496       // u32 number of the last sound datagram
+pub const S_A_COUNTER: u64 = 504   // datagram counter of the sound
+pub const S_A_PLAIN: u64 = 512     // address: plaintext of a sound datagram
+pub const S_A_DGRAM: u64 = 520     // address: the datagram
+pub const S_A_BLOCKS: u64 = 528    // counters, only ever increased by the tap's thread
+pub const S_A_FRAMES: u64 = 536
+pub const S_A_PEAK: u64 = 544      // loudest sample since it was last set to 0
+pub const S_A_SENT: u64 = 552
+pub const S_A_BYTES: u64 = 560
+pub const S_A_US: u64 = 568
+pub const S_PROP: u64 = 576        // a property address: selector, scope, element
+pub const S_PROP_SIZE: u64 = 592
+pub const S_FORMAT: u64 = 600      // AudioStreamBasicDescription, 40 bytes
+pub const S_TAP_SCRATCH: u64 = 640
+
+pub const AUDIO_HDR: u64 = 16
+pub const AUDIO_FRAMES: u64 = 256  // frames per datagram when the samples go out as they are
+pub const OPUS_FRAMES: u64 = 480   // one Opus frame: 10 ms
+pub const BLOCK_FRAMES: u64 = 4096 // the longest block the tap may deliver
+
+/// Encrypts and sends one sound datagram whose samples or packet already lie behind the header.
+priv fn send_sound(s: u64, frames: u64, codec: u8, capture_us: u64, len: u64) needs { Sys, std.Unsafe } {
+    let plain = rd64(s + S_A_PLAIN)
+    let dgram = rd64(s + S_A_DGRAM)
+    let seq = rd32(s + S_A_SEQ) + 1u32
+    wr32(s + S_A_SEQ, seq)
+    wr32(plain, seq)
+    put(plain + 4, frames, 2)
+    wr8(plain + 6, 2u8)
+    wr8(plain + 7, codec)
+    put(plain + 8, capture_us, 8)
+    let counter = rd64(s + S_A_COUNTER) + 1
+    wr64(s + S_A_COUNTER, counter)
+    wr32(dgram, 8u32) // type 8 (sound), direction 0 (to the viewer), two zero bytes
+    wr32(dgram + 4, rd32(s + S_SESSION))
+    wr64(dgram + 8, counter)
+    Sys.seal(s + S_KEY, dgram, plain, AUDIO_HDR + len, dgram + HDR)
+    let _ = Sys.sendto(rd32(s + S_FD).to_i32(), dgram, HDR + AUDIO_HDR + len + TAG, 0, s + S_PEER, 16u32)
+    wr64(s + S_A_SENT, rd64(s + S_A_SENT) + 1)
+    wr64(s + S_A_BYTES, rd64(s + S_A_BYTES) + HDR + AUDIO_HDR + len + TAG)
+}
+
+/// One block of sound lies at S_PCM: counts it, leaves silence out, sends the rest.
+priv fn sound_out(s: u64, frames: u64, peak: u64, capture_us: u64) needs { Sys, std.Unsafe } {
+    wr64(s + S_A_BLOCKS, rd64(s + S_A_BLOCKS) + 1)
+    wr64(s + S_A_FRAMES, rd64(s + S_A_FRAMES) + frames)
+    if peak > rd64(s + S_A_PEAK) { wr64(s + S_A_PEAK, peak) }
+    // Silence is not sent: while nothing plays, the sound costs no datagrams at all. The first 20 ms
+    // of a silence still go out, so that the encoder can finish what it holds of the sound before it.
+    if peak > 0 {
+        wr64(s + S_QUIET, 0)
+    } else {
+        let quiet = rd64(s + S_QUIET)
+        if quiet >= 960 { return }
+        wr64(s + S_QUIET, quiet + frames)
+    }
+    if rd64(s + S_PEER_SET) == 0 { return }
+    let t0 = Sys.mono_us()
+    let pcm = rd64(s + S_PCM)
+    let plain = rd64(s + S_A_PLAIN)
+    if rd64(s + S_SOUND_OPUS) != 0 {
+        let wait = rd64(s + S_WAIT)
+        let next = rd64(s + S_NEXT_US)
+        // Not what was due next (a pause, a stall): what waits belongs to another moment. Start afresh.
+        if (if capture_us > next { capture_us - next } else { next - capture_us }) > 5000 {
+            wr64(s + S_WAIT_LEN, 0)
+            let _ = Sys.opus_plain(rd64(s + S_ENC), 4028)
+        }
+        let waiting = rd64(s + S_WAIT_LEN)
+        if waiting == 0 { wr64(s + S_WAIT_US, capture_us) }
+        let _ = Sys.memcpy(wait + waiting * 4, pcm, frames * 4)
+        waiting = waiting + frames
+        wr64(s + S_NEXT_US, capture_us + frames * 1000000 / 48000)
+        while waiting >= OPUS_FRAMES {
+            let n = Sys.opus_encode(rd64(s + S_ENC), wait, OPUS_FRAMES.to_i32(), plain + AUDIO_HDR, 1024)
+            if n > 0 { send_sound(s, OPUS_FRAMES, 1u8, rd64(s + S_WAIT_US), n.to_u64()) }
+            waiting = waiting - OPUS_FRAMES
+            if waiting > 0 { let _ = Sys.memmove(wait, wait + OPUS_FRAMES * 4, waiting * 4) }
+            wr64(s + S_WAIT_US, rd64(s + S_WAIT_US) + OPUS_FRAMES * 1000000 / 48000)
+        }
+        wr64(s + S_WAIT_LEN, waiting)
+    } else {
+        let at: u64 = 0
+        while at < frames {
+            let part = std.num.min(frames - at, AUDIO_FRAMES)
+            let _ = Sys.memcpy(plain + AUDIO_HDR, pcm + at * 4, part * 4)
+            send_sound(s, part, 0u8, capture_us + at * 1000000 / 48000, part * 4)
+            at = at + part
+        }
+    }
+    wr64(s + S_A_US, rd64(s + S_A_US) + (Sys.mono_us() - t0))
+}
+
+/// 32-bit float sample to 16 bits, as the two bytes that go on the wire.
+priv fn to_i16(bits: u32) -> i32 {
+    (std.num.clamp(std.f32.from_bits(bits), -1.0, 1.0) * 32767.0).to_i32()
+}
+
+/// The tap's callback: 10 ms of what the system plays. Runs on Core Audio's own thread for the device.
+/// `input` is an AudioBufferList: the number of buffers, then per buffer its channels, bytes and address.
+@c_fn("sks_tap_io")
+pub fn tap_io(device: u32, now: u64, input: u64, input_time: u64, output: u64, output_time: u64, s: u64) -> i32 {
+    provide { std.Unsafe, Sys } {
+        if rd64(s + S_SOUND) == 0 { return 0 }
+        let count = rd32(input).to_u64()
+        if count == 0 || rd64(input + 16) == 0 { return 0 }
+        // Either one buffer with the channels side by side, or one buffer per channel.
+        let side = std.num.max(rd32(input + 8).to_u64(), 1)
+        let frames = rd32(input + 12).to_u64() / 4 / side
+        if frames == 0 || frames > BLOCK_FRAMES { return 0 }
+        let left = rd64(input + 16)
+        let right: u64 = if side == 1 && count > 1 && rd32(input + 28).to_u64() >= frames * 4 { rd64(input + 32) } else { 0 }
+        let second: u64 = if side > 1 { 4 } else { 0 }
+        let pcm = rd64(s + S_PCM)
+        let peak: i32 = 0
+        for f in 0..frames {
+            let l = to_i16(rd32(left + f * side * 4))
+            let r = to_i16(if right != 0 { rd32(right + f * 4) } else { rd32(left + f * side * 4 + second) })
+            put(pcm + f * 4, (l & 0xffff).to_u64(), 2)
+            put(pcm + f * 4 + 2, (r & 0xffff).to_u64(), 2)
+            peak = std.num.max(peak, std.num.max(if l < 0 { 0 - l } else { l }, if r < 0 { 0 - r } else { r }))
+        }
+        // How old the first sample is: the callback's input time against the same clock now.
+        let host_now = Sys.host_time()
+        let then = rd64(input_time + 8)
+        let age: u64 = if then == 0 || then > host_now { 0 } else { Sys.host_to_nanos(host_now - then) / 1000 }
+        sound_out(s, frames, peak.to_u64(), since(Sys.now_us(), age))
+        0
+    }
+}
+
+priv fn text(send: u64, value: std.ffi.CStr) -> u64 needs { Sys, Msg } {
+    Msg.text(send, Sys.get_class(c"NSString"), Sys.sel(c"stringWithUTF8String:"), value)
+}
+
+priv fn yes_no(send: u64, on: bool) -> u64 needs { Sys, Msg } {
+    Msg.get_bool(send, Sys.get_class(c"NSNumber"), Sys.sel(c"numberWithBool:"), if on { 1u8 } else { 0u8 })
+}
+
+priv fn property(s: u64, selector: u32) needs { std.Unsafe } {
+    wr32(s + S_PROP, selector)
+    wr32(s + S_PROP + 4, 0x676c6f62u32) // 'glob'
+    wr32(s + S_PROP + 8, 0u32)
+}
+
+/// Starts reading everything the system plays through a Core Audio tap (macOS 14.2 and later).
+/// With `mute`, what the tap captures is not played on the Mac itself for as long as the tap is read.
+/// Returns "" or what went wrong.
+pub fn sound_start(s: u64, opus: bool, mute: bool) -> str needs { Sys, Msg, std.Unsafe } {
+    let send = Sys.msg_send().raw()
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    let cls = Sys.get_class(c"CATapDescription")
+    if cls == 0 { return "this macOS has no audio taps" }
+    let description = Msg.get1(send, Msg.get(send, cls, Sys.sel(c"alloc")), Sys.sel(c"initStereoGlobalTapButExcludeProcesses:"), Msg.get(send, Sys.get_class(c"NSArray"), Sys.sel(c"array")))
+    if description == 0 { return "no tap description" }
+    Msg.set_u64(send, description, Sys.sel(c"setName:"), text(send, c"sakusaku"))
+    Msg.set_bool(send, description, Sys.sel(c"setPrivate:"), 1u8)
+    // "Muted when tapped" (2): the sound stays away from the speakers only while somebody reads the tap,
+    // so it comes back by itself when the reading stops, whatever the reason.
+    if mute { Msg.set_u64(send, description, Sys.sel(c"setMuteBehavior:"), 2) }
+    wr32(s + S_TAP, 0u32)
+    let created = Sys.tap_create(description, s + S_TAP)
+    let uuid = Msg.get(send, Msg.get(send, description, Sys.sel(c"UUID")), Sys.sel(c"UUIDString"))
+    Sys.release(description)
+    if created != 0 { return "the tap could not be created" }
+    let tap = rd32(s + S_TAP)
+    // What the tap delivers: only 48 kHz floats are taken.
+    property(s, 0x74666d74u32) // 'tfmt'
+    wr32(s + S_PROP_SIZE, 40u32)
+    let asked = Sys.audio_get(tap, s + S_PROP, 0u32, 0, s + S_PROP_SIZE, s + S_FORMAT)
+    if asked != 0 || std.f64.from_bits(rd64(s + S_FORMAT)) != 48000.0 || rd32(s + S_FORMAT + 8) != 0x6c70636du32 || (rd32(s + S_FORMAT + 12) & 1u32) == 0u32 || rd32(s + S_FORMAT + 32) != 32u32 {
+        let _ = Sys.tap_destroy(tap)
+        return "the tap does not deliver 48000 Hz floats"
+    }
+    // What the system made of the wish to mute: asked back from the tap itself.
+    property(s, 0x74647363u32) // 'tdsc'
+    wr32(s + S_PROP_SIZE, 8u32)
+    wr64(s + S_TAP_SCRATCH, 0)
+    let muted = mute
+    if Sys.audio_get(tap, s + S_PROP, 0u32, 0, s + S_PROP_SIZE, s + S_TAP_SCRATCH) == 0 && rd64(s + S_TAP_SCRATCH) != 0 {
+        let made = rd64(s + S_TAP_SCRATCH)
+        muted = Msg.get(send, made, Sys.sel(c"isMuted")) != 0
+        Sys.release(made)
+    }
+    wr64(s + S_TAP_MUTED, if muted { 1 } else { 0 })
+    // A device of this process alone that holds nothing but the tap: the tap is read through it.
+    let set = Sys.sel(c"setObject:forKey:")
+    let entry = Msg.get(send, Sys.get_class(c"NSMutableDictionary"), Sys.sel(c"dictionary"))
+    Msg.put2(send, entry, set, uuid, text(send, c"uid"))
+    Msg.put2(send, entry, set, yes_no(send, false), text(send, c"drift"))
+    let about = Msg.get(send, Sys.get_class(c"NSMutableDictionary"), Sys.sel(c"dictionary"))
+    Msg.put2(send, about, set, Msg.get(send, Msg.get(send, Sys.get_class(c"NSUUID"), Sys.sel(c"UUID")), Sys.sel(c"UUIDString")), text(send, c"uid"))
+    Msg.put2(send, about, set, text(send, c"sakusaku"), text(send, c"name"))
+    Msg.put2(send, about, set, yes_no(send, true), text(send, c"private"))
+    Msg.put2(send, about, set, yes_no(send, false), text(send, c"stacked"))
+    Msg.put2(send, about, set, yes_no(send, true), text(send, c"tapautostart"))
+    Msg.put2(send, about, set, Msg.get1(send, Sys.get_class(c"NSArray"), Sys.sel(c"arrayWithObject:"), entry), text(send, c"taps"))
+    wr32(s + S_TAP_DEVICE, 0u32)
+    if Sys.aggregate_create(about, s + S_TAP_DEVICE) != 0 {
+        let _ = Sys.tap_destroy(tap)
+        return "the device for the tap could not be created"
+    }
+    let device = rd32(s + S_TAP_DEVICE)
+    property(s, 0x6673697au32) // 'fsiz': frames per callback
+    wr32(s + S_TAP_SCRATCH, OPUS_FRAMES.to_u32())
+    let _ = Sys.audio_set(device, s + S_PROP, 0u32, 0, 4u32, s + S_TAP_SCRATCH)
+    wr64(s + S_SOUND_OPUS, if opus && rd64(s + S_ENC) != 0 { 1 } else { 0 })
+    wr64(s + S_WAIT_LEN, 0)
+    wr64(s + S_NEXT_US, 0)
+    wr64(s + S_QUIET, 960)
+    wr64(s + S_TAP_IO, 0)
+    wr64(s + S_SOUND, 1)
+    let started = Sys.io_create(device, Sys.tap_io_fn().raw(), s, s + S_TAP_IO)
+    if started == 0 { started = Sys.device_start(device, rd64(s + S_TAP_IO)) }
+    if started != 0 {
+        wr64(s + S_SOUND, 0)
+        if rd64(s + S_TAP_IO) != 0 { let _ = Sys.io_destroy(device, rd64(s + S_TAP_IO)) }
+        let _ = Sys.aggregate_destroy(device)
+        let _ = Sys.tap_destroy(tap)
+        return "the tap did not start"
+    }
+    ""
+}
+
+/// Stops the callback (none runs after this) and removes the device and the tap.
+pub fn sound_stop(s: u64) needs { Sys, std.Unsafe } {
+    if rd64(s + S_SOUND) == 0 { return }
+    let device = rd32(s + S_TAP_DEVICE)
+    let _ = Sys.device_stop(device, rd64(s + S_TAP_IO))
+    let _ = Sys.io_destroy(device, rd64(s + S_TAP_IO))
+    let _ = Sys.aggregate_destroy(device)
+    let _ = Sys.tap_destroy(rd32(s + S_TAP))
+    wr64(s + S_SOUND, 0)
+    wr64(s + S_TAP_MUTED, 0)
+}
+
+/// Makes the Opus encoder the sound goes through, once: 128 kbit/s at half the default effort
+/// (one 10 ms frame took about 250 us to encode instead of 320, with nothing lost that is heard).
+/// Returns false when the settings did not take.
+pub fn sound_prepare(s: u64) -> bool needs { Sys, std.Unsafe } {
+    wr64(s + S_PCM, Sys.calloc(BLOCK_FRAMES, 4))
+    wr64(s + S_WAIT, Sys.calloc(BLOCK_FRAMES + OPUS_FRAMES, 4))
+    wr64(s + S_A_PLAIN, Sys.calloc(1, AUDIO_HDR + 1280))
+    wr64(s + S_A_DGRAM, Sys.calloc(1, HDR + AUDIO_HDR + 1280 + TAG))
+    // "Restricted low delay" (2051): the music coder alone, which looks 2.5 ms ahead instead of 6.5.
+    let encoder = Sys.opus_create(48000, 2, 2051, s + S_TAP_SCRATCH)
+    wr64(s + S_ENC, encoder)
+    if encoder == 0 { return false }
+    let _ = Sys.opus_set(encoder, 4002, 0, 0, 0, 0, 0, 0, 128000) // bitrate
+    let _ = Sys.opus_set(encoder, 4010, 0, 0, 0, 0, 0, 0, 5)      // complexity
+    wr64(s + S_TAP_SCRATCH, 0)
+    let _ = Sys.opus_set(encoder, 4003, 0, 0, 0, 0, 0, 0, s + S_TAP_SCRATCH) // what is the bitrate?
+    rd32(s + S_TAP_SCRATCH) == 128000u32
+}

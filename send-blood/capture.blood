@@ -37,7 +37,9 @@ pub const S_PAIR: u64 = 272        // one key and one value for a one-entry dict
 pub const S_TIMING: u64 = 288      // CMSampleTimingInfo, 72 bytes (capture queue)
 pub const S_NUMBER: u64 = 360      // scratch for a number (capture queue)
 pub const S_SET: u64 = 368         // parameter set address, size, count (encoder thread)
-pub const S_SIZE: u64 = 400
+pub const S_BLOCK_DESC: u64 = 392  // address of the descriptor every completion block points to
+// 400 and up: the sound (sound.blood)
+pub const S_SIZE: u64 = 1024
 
 pub const BUF_SIZE: u64 = 4194304
 pub const HDR: u64 = 16
@@ -230,11 +232,19 @@ pub fn block_error(block: u64, error: u64) {
 }
 
 /// Calls `start` with a block and waits until the block ran. Returns [object, error], or (0, 1) on a timeout.
-priv fn wait_block(invoke: u64, seconds: i64, start: |u64| -> ()) -> (u64, u64) needs { Sys, std.Unsafe } {
+/// Whoever takes the block copies it, and the copy keeps pointing to the block's descriptor until the
+/// copy is released, which can be long after the block ran: the descriptor is made once and never freed.
+/// (Freeing it with the block was a use after free: the sender crashed when ScreenCaptureKit let go of
+/// a completion block whose descriptor had been handed out again.)
+priv fn wait_block(s: u64, invoke: u64, seconds: i64, start: |u64| -> ()) -> (u64, u64) needs { Sys, std.Unsafe } {
     let wait = Sys.calloc(3, 8)
     wr64(wait, Sys.semaphore_create(0))
-    let descriptor = Sys.calloc(2, 8)
-    wr64(descriptor + 8, 40)
+    if rd64(s + S_BLOCK_DESC) == 0 {
+        let made = Sys.calloc(2, 8)
+        wr64(made + 8, 40)
+        wr64(s + S_BLOCK_DESC, made)
+    }
+    let descriptor = rd64(s + S_BLOCK_DESC)
     let block = Sys.calloc(5, 8)
     wr64(block, Sys.stack_block().raw())
     wr64(block + 16, invoke)
@@ -248,7 +258,6 @@ priv fn wait_block(invoke: u64, seconds: i64, start: |u64| -> ()) -> (u64, u64) 
         Sys.dispatch_release(rd64(wait))
         Sys.free(wait)
         Sys.free(block)
-        Sys.free(descriptor)
     }
     out
 }
@@ -287,7 +296,7 @@ pub fn capture_start(s: u64, width: u64, height: u64, fps: u64, kbps: u64, timel
     // The display to capture.
     let cls = Sys.get_class(c"SCShareableContent")
     let content_sel = Sys.sel(c"getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:")
-    let (content, _err) = wait_block(Sys.block_object_error_fn().raw(), 10) { block => Msg.shareable_content(send, cls, content_sel, 0u8, 1u8, block) }
+    let (content, _err) = wait_block(s, Sys.block_object_error_fn().raw(), 10) { block => Msg.shareable_content(send, cls, content_sel, 0u8, 1u8, block) }
     if content == 0 { return "no display to capture (is screen recording allowed?)" }
     defer Sys.release(content)
     let display = Msg.get(send, Msg.get(send, content, Sys.sel(c"displays")), Sys.sel(c"firstObject"))
@@ -340,7 +349,7 @@ pub fn capture_start(s: u64, width: u64, height: u64, fps: u64, kbps: u64, timel
         return "the capture stream refused its output"
     }
     let start_sel = Sys.sel(c"startCaptureWithCompletionHandler:")
-    let (_none, failed) = wait_block(Sys.block_error_fn().raw(), 10) { block => Msg.set_u64(send, stream, start_sel, block) }
+    let (_none, failed) = wait_block(s, Sys.block_error_fn().raw(), 10) { block => Msg.set_u64(send, stream, start_sel, block) }
     if failed != 0 {
         capture_release(s)
         return "the capture did not start (is screen recording allowed?)"
@@ -378,7 +387,7 @@ pub fn capture_stop(s: u64) needs { Sys, Msg, std.Unsafe } {
     wr64(s + S_STOPPED, 1)
     let stream = rd64(s + S_STREAM)
     let stop_sel = Sys.sel(c"stopCaptureWithCompletionHandler:")
-    let _ = wait_block(Sys.block_error_fn().raw(), 3) { block => Msg.set_u64(send, stream, stop_sel, block) }
+    let _ = wait_block(s, Sys.block_error_fn().raw(), 3) { block => Msg.set_u64(send, stream, stop_sel, block) }
     // Let a picture that is being handled finish, then the encoder: no callback runs after this.
     Sys.sync_f(rd64(s + S_QUEUE), 0, Sys.nothing_fn().raw())
     let _ = Sys.vt_complete(rd64(s + S_VT), s + S_NO_TIME)

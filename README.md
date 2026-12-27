@@ -2,7 +2,7 @@
 
 Mac の画面を Linux（Omarchy）へ映して操作する、自作の送受信ペアとランチャー。Sunshine + Moonlight の代わりを自分で作る実験で、画面構成は Moonlight に寄せている。
 
-映像とキーボード・マウスが通る。音声、ゲームパッド、PIN ペアリングは無い（接続の許可は事前共有鍵）。
+映像、音声、キーボード・マウスが通る。ゲームパッドと PIN ペアリングは無い（接続の許可は事前共有鍵）。
 
 ![PC 一覧](docs/ui-computers.png)
 
@@ -11,10 +11,10 @@ Mac の画面を Linux（Omarchy）へ映して操作する、自作の送受信
 | 場所 | 中身 |
 |---|---|
 | `shim/` | C。暗号、時計、ホストの死活確認、プロセスの引き継ぎ（`shim/mac/` と `shim/linux/` は書き直す前の連携部で、最初の言語比較と計測ツールだけが使う） |
-| `core/` | Rust。`sk-send`（Mac 側の常駐。画面取得・エンコード・入力の注入は `src/glue_mac.rs`）、`sk-view`（Linux 側の配信ウィンドウ。ウィンドウ・入力・デコード・描画は `src/glue_linux.rs`）、`sk-probe`（窓を出さない確認用） |
-| `send-blood/` | 送信側の Blood 版（`sk-send` と同じ動き。連携部も Blood） |
-| `view-blood/` | 配信ウィンドウの Blood 版（`sk-view` と同じ動き。連携部も Blood） |
-| `ui-blood/` | Blood + pkg/ui のランチャー `sakusaku`（PC 一覧 → アプリ一覧 → 配信、設定）。`model.blood` がルール、`app.blood` が描画と実行 |
+| `send-blood/` | Blood。送信側 `sk-send`（Mac 側の常駐。画面と音の取得・エンコード・入力の注入）。既定 |
+| `view-blood/` | Blood。配信ウィンドウ `sk-view`（Linux 側。ウィンドウ・入力・デコード・描画・音の出力）。既定 |
+| `core/` | Rust。同じ `sk-send`（`src/glue_mac.rs`）と `sk-view`（`src/glue_linux.rs`）、それに `sk-probe`（窓を出さない確認用） |
+| `ui-blood/` | Blood + pkg/ui のランチャー `sakusaku`（PC 一覧 → アプリ一覧 → 配信、設定）。`model.blood` がルール、`app.blood` が描画と実行。既定 |
 | `ui-gpui/` | 同じランチャーの Rust + gpui 版。`model/` がルール、`app/` が描画と実行 |
 | `bench/` | 遅延と CPU・メモリの計測 |
 | `rust-v1/` `blood/` `rust-v2/` | 最初の言語比較の記録（映像のみ）。今の shim とは別物として残してある |
@@ -26,19 +26,22 @@ Mac の画面を Linux（Omarchy）へ映して操作する、自作の送受信
 
 鍵は両方のマシンの `~/.config/sakusaku/key`（16 進 64 文字、権限 600）に同じものを置く。
 
-Mac:
+Mac（Blood 0.0.23 と、Homebrew の `opus` が要る）:
 
-    make && (cd core && cargo build --release)
-    tools/install-mac-service.sh   # ログイン時に起動する常駐として入れる（下の「常駐と音声」）
-    ./core/sk-send                 # または手で起動する。UDP 47810 で待ち、接続が無い間は画面を取得しない
+    make
+    tools/install-mac-service.sh   # Blood 版の送信側をビルドして、ログイン時に起動する常駐として入れる（下の「常駐と音声」）
+    ./send-blood/bin/sk-send       # または tools/build-send-blood.sh のあと手で起動する。UDP 47810 で待ち、接続が無い間は画面を取得しない
 
 `sk-send` を動かすプロセスには、画面収録とアクセシビリティの許可が要る（システム設定 > プライバシーとセキュリティ）。手で起動した場合は、起動元のターミナルの許可が使われる。
 
-Linux:
+Linux（SDL3、FFmpeg、libopus が要る）:
 
-    make && (cd core && cargo build --release)
+    make
+    tools/build-view-blood.sh
     tools/build-ui-blood.sh
     ./ui-blood/bin/sakusaku
+
+Rust 版は両方とも `(cd core && cargo build --release)`。切り替え方は「Blood 版で揃える」の節。
 
 配信ウィンドウのキー操作: `Ctrl+Alt+Shift+Q` 終了、`+X` 全画面の切り替え、`+G` キーボードの占有（Super などを Mac に送る）の切り替え。Super は Command、Alt は Option として届く。
 
@@ -86,7 +89,7 @@ Mac で鳴っている音（システム全体）を配信ウィンドウで鳴�
 - Mac 本体でも鳴り続ける。ランチャーの Settings > Host speakers を Muted にする（`sk-view --mute-host`）と、配信している間だけ Mac 本体は無音になり、音は配信側だけで鳴る。タップの「読まれている間は本体に流さない」動作を使うので、配信が終わるか送信側が止まれば本体の音は戻る。タップが使えず ScreenCaptureKit に切り替わったときは無音にできない（送信側のログに出る）。無音の指定が通ったことはタップに問い合わせて確認し、その間も配信側に同じ大きさで届くこと（1000 Hz が 1561、指定なしで 1581）を確認した。Mac 本体が実際に無音になることは測る手段が無く、人の耳で確かめる。
 - 取れる音は Mac の音量に左右されない（音量 31 % のとき、振幅 1560 で鳴らした音が 1559 で届いた）。消音そのものは ScreenCaptureKit の経路でだけ確認した。
 
-3 つの経路を同じ日に測った（Omarchy、Wi-Fi の同一 LAN。Mac の出力は Bluetooth のヘッドホン）。
+3 つの経路を同じ日に測った（Omarchy、Wi-Fi の同一 LAN。Mac の出力は Bluetooth のヘッドホン）。この節の計測と、ScreenCaptureKit への切り替えは Rust 版のもの。
 
 | | ScreenCaptureKit、無圧縮（最初の版） | タップ、無圧縮 | タップ + Opus（既定） |
 |---|---|---|---|
@@ -104,6 +107,45 @@ Mac で鳴っている音（システム全体）を配信ウィンドウで鳴�
 - 接続と切断を 9 回繰り返しても（うち 1 回は配信ウィンドウを強制終了）送信側は同じプロセスのまま、メモリは 8.3 → 9.0 MB、待機中の CPU は 0。
 
 受信側の待ち行列は遅れそのものなので、小さく保つ（既定 15 ms、`--audio-cushion`）。データグラムの届く時刻の揺れは 2 秒ごとに見て中央値 4.0 ms、最大 10.5 ms だった（90 秒）。10 ms にすると 90 秒に 1 回途切れたので 15 ms にした（15 ms では 60 秒で途切れなし、その間の揺れの最大は 15.2 ms）。それでも遅れて届いて途切れたら 5 ms ずつ増やし（最大 80 ms）、途切れない時間が続けば 5 ms 戻す（最初は 1 分、途切れるたびに倍、最大 16 分）。待ち行列がそれより長くなっていたら、その分だけ届いた音を捨てて詰める。数個までの欠落は Opus のデコーダーが前の音から補う。
+
+## Blood 版で揃える（2026-12-28）
+
+既定を 3 つとも Blood 版にした: ランチャー（`ui-blood/`）、配信ウィンドウ（`view-blood/`）、送信側（`send-blood/`、常駐として入る）。Rust 版（`core/` と `ui-gpui/`）は同じことができる別の組として残してある。
+
+Blood 版に足したもの:
+
+- 配信ウィンドウ: 音声（SDL への出力、待ち行列の調整、Opus のデコードと欠落の補い）、ホスト名での接続、`--no-audio` `--pcm` `--mute-host` `--audio-cushion`。
+- 送信側: 音声（Core Audio のタップ、Opus、無音は送らない、Mac 本体を無音にする指定）、常駐用の `--service` と `--ask`、手で起動した送信側からの引き継ぎ、ログの時刻、`--stats`。
+
+同じ条件で交互に 3 回ずつ測った（Mac は使用中、音を流しながら）:
+
+| | Rust 版（`sk-send` + `sk-view`） | Blood 版 |
+|---|---|---|
+| 送信側の CPU | 10.7 / 11.4 / 10.4 % | 12.9 / 7.9 / 11.1 % |
+| 配信ウィンドウの CPU | 4.7 / 4.6 / 3.9 % | 5.1 / 3.3 / 4.6 % |
+| 配信ウィンドウのメモリ（PSS） | 45.4〜45.5 MB | 45.6〜46.5 MB |
+| 映像の遅れ（画面→表示、時計のずれ込み） | 6.2〜7.0 ms | 5.3〜6.8 ms |
+| 届いた時点での音の古さ（時計のずれ込み） | 27.7〜28.1 ms | 27.8〜28.1 ms |
+| 受信側の音の待ち行列 | 14.5〜17.4 ms | 12.6〜25.4 ms |
+| 送信側の音 1 かたまり（10 ms）あたりの仕事 | 約 375 µs | 352〜370 µs |
+| 送信側の待機中 | CPU 0、8.5〜9.0 MB | CPU 0、8.7 MB |
+| 実行ファイル（送信側 / 配信ウィンドウ） | 750 KB / 592 KB | 528 KB / 546 KB |
+
+差は測定のばらつきの中で、どちらが速いとは言えない。（2 台の時計のずれは日の中で動くので、「時計のずれ込み」の値は上の節の値と比べられない。同じ表の中でだけ比べる。）
+
+確認したこと: ランチャー → Blood 版の配信ウィンドウ → `Ctrl+Alt+Shift+Q` → ランチャー、の往復。Blood 版の常駐経由でのポインタ移動（狙った位置から 0.3 pt 以内）。1000 Hz の音が Blood 版の送信側と配信ウィンドウを通って PipeWire に 1000 Hz で届くこと。指定を変えながらの接続と切断 15 回。Tailscale の名前（`--host my-macbook`）での接続。
+
+途中で分かったこと:
+
+- Blood 版の送信側に、前からあった解放後の使用があった。ScreenCaptureKit に渡す完了ブロックの記述子を、ブロックが呼ばれた直後に解放していたが、ScreenCaptureKit が持つブロックの写しはその記述子を指したまま後で手放される。2 回目の接続で一度落ちて見つかった。記述子を一度だけ作って解放しないようにして直した（Rust 版は最初から静的な値だった）。
+- `opus_encoder_ctl` は値を可変長引数で受け取る。arm64 の macOS では可変長引数はスタックに積まれるので、Blood からは使わない引数 6 個でレジスタを埋めて値をスタックに載せている。設定が効いたことは読み返して確かめている。
+
+Blood 版に無いもの:
+
+- 送信側: タップが使えないときの ScreenCaptureKit の音声（Blood 版は音声なしになり、ログに理由が出る）、`--tap-test`、`SK_QOS`。
+- 配信ウィンドウ: 計測用の機能（`--stats` の `screen:` 行、`SK_AUDIO_DUMP`、`SK_TEST_PHASE`）。
+
+Rust 版に戻すとき: 送信側は `SK_SENDER=rust tools/install-mac-service.sh`、配信ウィンドウは `SAKUSAKU_VIEW=$HOME/Projects/sakusaku-stream/core/sk-view` を付けてランチャーを起動する（gpui 版のランチャーは Rust 版の配信ウィンドウを起動する）。
 
 ## 全画面と、画面に出るまでの時間（2026-12-27）
 
@@ -217,6 +259,5 @@ Settings の Sound（音声のオン・オフ）と Host speakers（配信中に
 - ホストの状態はランチャーを開いたとき、画面を切り替えたとき、Refresh を押したときに確認する。待機中の負荷を無くすため、裏で定期的には確認しない。
 - 繋がらない PC を選ぶと黒いウィンドウが出たままになる。`Ctrl+Alt+Shift+Q` で戻る。
 - 同じ LAN なら LAN、外なら Tailscale、という自動切り替えは無い。PC を 2 つ登録して選ぶ。
-- 音声は Rust の `sk-send` と `sk-view` だけが扱う。Blood 版の送信側・配信ウィンドウは映像と入力のみ。
 - 配信中に Mac の出力先（スピーカー、ヘッドホン）を切り替えたときの音声は試していない。タップの形式は接続のたびに確かめるので、おかしくなったら繋ぎ直す。
 - 送信側と受信側で音の時計の進みがわずかに違うため、長く鳴らし続けると数分に一度、5 ms ほどの詰めか途切れが入る。

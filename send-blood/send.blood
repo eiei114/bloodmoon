@@ -3,7 +3,9 @@ namespace sksend
 // sk-send in Blood: waits for a viewer, then captures the Mac screen for it and applies its keyboard
 // and mouse input. Ported from core/src/bin/sk_send.rs. One thread sleeps on the socket (for ever while
 // no viewer is connected) and handles hello / keyframe requests / bye / ping / input; video goes out
-// on the encoder's thread (capture.blood).
+// on the encoder's thread (capture.blood) and sound on the thread of the tap it is read from (sound.blood).
+// --service is the mode for the login service (tools/install-mac-service.sh), --ask shows the
+// permission dialogs.
 
 const T_HELLO: u8 = 2u8
 const T_IDR: u8 = 3u8
@@ -18,6 +20,30 @@ priv fn arg(args: Vec<str>, name: str, default: str) -> str {
         if args[i] == name && i + 1 < args.len() { return args[i + 1].clone() }
     }
     default.clone()
+}
+
+priv fn flag(args: Vec<str>, name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Writes a line to the log with the local time in front, "12-28 03:45:01". `scratch` is 64 bytes for the C calls.
+priv fn log(scratch: u64, line: str) needs { Sys, std.Unsafe, std.sys.Stdio } {
+    wr64(scratch, Sys.time(0).to_u64())
+    let _ = Sys.localtime(scratch, scratch + 8)
+    // struct tm starts with seconds, minutes, hours, day of the month, month
+    let at = scratch + 8
+    std.sys.Stdio.eprintln("${two(rd32(at + 16).to_u64() + 1)}-${two(rd32(at + 12).to_u64())} ${two(rd32(at + 8).to_u64())}:${two(rd32(at + 4).to_u64())}:${two(rd32(at).to_u64())} $line")
+}
+
+priv fn allowed(yes: bool) -> str { if yes { "allowed" } else { "not allowed" } }
+
+priv fn to_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(text.len())
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    out
 }
 
 priv fn hex_val(c: u8) -> u64 {
@@ -62,6 +88,41 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     let args = std.os.args()
     let home = std.os.env("HOME") ?? ""
     let s = Sys.calloc(1, S_SIZE)
+    let scratch = Sys.calloc(1, 128)
+    if flag(args, "--ask") {
+        // Makes macOS show its permission dialogs and list this program in System Settings.
+        let _ = Sys.screen_request()
+        wr64(scratch, rd64(Sys.key_ax_prompt().raw()))
+        wr64(scratch + 8, rd64(Sys.cf_true().raw()))
+        let options = Sys.dict_create(0, scratch, scratch + 8, 1, Sys.dict_key_cb().raw(), Sys.dict_value_cb().raw())
+        let _ = Sys.input_trusted_ask(options)
+        Sys.cf_release(options)
+        // The dialogs belong to this process: stay a moment so they are not withdrawn with it.
+        let _ = Sys.poll(0, 0u32, 3000)
+        log(scratch, "permissions: screen recording ${allowed(Sys.screen_allowed() != 0u8)}, accessibility ${allowed(Sys.input_trusted() != 0u8)}")
+        return 0u8
+    }
+    // As a login service (--service) this program only starts working once macOS allows both screen
+    // recording and input. Until then it leaves again; launchd starts it anew every few seconds,
+    // because a running program does not see a screen recording permission granted after it started.
+    let service = flag(args, "--service")
+    let waiting = "$home/Library/Application Support/sakusaku/waiting"
+    if service && !(Sys.screen_allowed() != 0u8 && Sys.input_trusted() != 0u8) {
+        // Said once an hour, not at every start: the file holds when it was last said.
+        let said = std.num.parse_u64((std.sys.Fs.read_text(waiting) ?? "").trim()) ?? 0
+        let now_s = Sys.now_us() / 1000000
+        if now_s < said || now_s - said >= 3600 {
+            log(scratch, "waiting for permission in System Settings > Privacy & Security: screen recording ${allowed(Sys.screen_allowed() != 0u8)}, accessibility ${allowed(Sys.input_trusted() != 0u8)}")
+            try {
+                std.sys.Fs.make_dir_all("$home/Library/Application Support/sakusaku")?
+                std.sys.Fs.write(waiting, to_bytes("$now_s"))?
+            } catch { std.sys.IoError { .. } => () }
+        }
+        let _ = Sys.poll(0, 0u32, 10000)
+        return 75u8
+    }
+    if service { try { std.sys.Fs.remove(waiting)? } catch { std.sys.IoError { .. } => () } }
+    let show_stats = flag(args, "--stats")
     let key_path = arg(args, "--key", "$home/.config/sakusaku/key")
     if !load_key(key_path, s + S_KEY) {
         std.sys.Stdio.eprintln("$key_path: missing, or not 64 hex characters")
@@ -79,8 +140,20 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     wr8(local + 1, 2u8)
     wr8(local + 2, (port / 256).to_u8())
     wr8(local + 3, (port % 256).to_u8())
-    if fd < 0 || Sys.bind(fd, local, 16u32) != 0 {
-        std.sys.Stdio.eprintln("could not bind UDP port $port")
+    let bound = fd >= 0 && Sys.bind(fd, local, 16u32) == 0
+    if !bound && fd >= 0 && service {
+        // A sender started by hand holds the port: the service takes over from it.
+        log(scratch, "UDP port $port is in use: stopping a sender that was started by hand")
+        let _ = Sys.system(c"/usr/bin/pkill -x sk-send")
+        let tries: u64 = 0
+        while !bound && tries < 20 {
+            let _ = Sys.poll(0, 0u32, 200)
+            bound = Sys.bind(fd, local, 16u32) == 0
+            tries = tries + 1
+        }
+    }
+    if !bound {
+        log(scratch, "could not bind UDP port $port")
         return 2u8
     }
     wr32(s + S_FD, fd.to_u32())
@@ -89,8 +162,9 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     wr64(s + S_DGRAM, Sys.calloc(1, HDR + VIDEO_HDR + CHUNK + TAG))
     let _ = Sys.random(s + S_SESSION, 4)
     if Sys.input_trusted() == 0u8 {
-        std.sys.Stdio.eprintln("warning: no Accessibility permission, keyboard and mouse input will be ignored by macOS")
+        log(scratch, "warning: no Accessibility permission, keyboard and mouse input will be ignored by macOS")
     }
+    if !sound_prepare(s) { log(scratch, "warning: the Opus encoder is missing or did not take its settings") }
 
     let poll = Sys.calloc(1, 8)
     wr32(poll, fd.to_u32())
@@ -114,6 +188,14 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     let run_h: u64 = 0
     let run_fps: u64 = 0
     let run_kbps: u64 = 0
+    // The sound wishes of the viewer as one number: 1 = send it, 2 = as Opus, 4 = keep this Mac itself silent.
+    let want_sound: u64 = 0
+    let run_sound: u64 = 0
+    let st_a_blocks: u64 = 0
+    let st_a_frames: u64 = 0
+    let st_a_sent: u64 = 0
+    let st_a_bytes: u64 = 0
+    let st_a_us: u64 = 0
     let session: u32 = 0u32
     let counter: u64 = 0
     let last_hello: u64 = 0
@@ -124,7 +206,7 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
     let st_encode: u64 = 0
     let st_send: u64 = 0
     let st_bytes: u64 = 0
-    std.sys.Stdio.eprintln("sk-send ready")
+    log(scratch, "sk-send ready")
 
     while true {
         // With no viewer there is nothing to time out: sleep until a datagram arrives.
@@ -180,7 +262,9 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
                 want_h = if len >= 26 { get(ctl + 18, 2) } else { 832 }
                 want_fps = if len >= 26 { get(ctl + 20, 2) } else { default_fps }
                 want_kbps = if len >= 26 { get(ctl + 22, 4) } else { default_kbps }
-                if fresh || !same_addr { std.sys.Stdio.eprintln("viewer ${show_addr(from)} connected: ${want_w}x${want_h} $want_fps fps $want_kbps kbps") }
+                // One more byte of flags: 1 = send the sound too, 2 = Opus is understood, 4 = keep this Mac itself silent meanwhile.
+                want_sound = if len >= 27 && (rd8(ctl + 26) & 1u8) != 0u8 { (rd8(ctl + 26) & 7u8).to_u64() } else { 0 }
+                if fresh || !same_addr { log(scratch, "viewer ${show_addr(from)} connected: ${want_w}x${want_h} $want_fps fps $want_kbps kbps${if want_sound != 0 { ", with sound" } else { "" }}") }
                 let _ = Sys.memcpy(s + S_PEER, from, 16)
                 wr64(s + S_PEER_SET, 1)
                 session = o_session
@@ -191,7 +275,7 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
                 capture_request_keyframe(s)
             } else if kind == T_BYE && o_session == session && o_counter > counter && has_peer {
                 counter = o_counter
-                std.sys.Stdio.eprintln("viewer left")
+                log(scratch, "viewer left")
                 wr64(s + S_PEER_SET, 0)
                 want_w = 0
                 input.release_all()
@@ -213,19 +297,21 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
         let lost = rd64(s + S_PEER_SET) != 0 && now - last_hello > 3000000
         let ended = run_w != 0 && rd64(s + S_STOPPED) != 0
         if lost || ended {
-            std.sys.Stdio.eprintln(if lost { "viewer timed out" } else { "capture ended" })
+            log(scratch, if lost { "viewer timed out" } else { "capture ended" })
             wr64(s + S_PEER_SET, 0)
             want_w = 0
             input.release_all()
         }
 
         // Capture runs exactly while a viewer wants it.
-        if want_w == 0 { want_h = 0; want_fps = 0; want_kbps = 0 }
-        if run_w != want_w || run_h != want_h || run_fps != want_fps || run_kbps != want_kbps {
+        if want_w == 0 { want_h = 0; want_fps = 0; want_kbps = 0; want_sound = 0 }
+        if run_w != want_w || run_h != want_h || run_fps != want_fps || run_kbps != want_kbps || run_sound != want_sound {
             if run_w != 0 {
+                sound_stop(s)
                 capture_stop(s)
                 run_w = 0
-                std.sys.Stdio.eprintln("capture stopped")
+                run_sound = 0
+                log(scratch, "capture stopped")
             }
             if want_w != 0 {
                 let failed = capture_start(s, want_w, want_h, want_fps, want_kbps, timeline_factor)
@@ -234,21 +320,52 @@ priv fn run() -> u8 needs { Sys, Msg, std.Unsafe, std.sys.Fs, std.sys.Env, std.s
                     run_h = want_h
                     run_fps = want_fps
                     run_kbps = want_kbps
+                    run_sound = want_sound
+                    // The statistics start over with this capture.
                     st_at = now
+                    st_frames = rd64(s + S_FRAMES)
+                    st_deliver = rd64(s + S_DELIVER_US)
+                    st_encode = rd64(s + S_ENCODE_US)
+                    st_send = rd64(s + S_SEND_US)
+                    st_bytes = rd64(s + S_BYTES)
+                    st_a_blocks = rd64(s + S_A_BLOCKS)
+                    st_a_frames = rd64(s + S_A_FRAMES)
+                    st_a_sent = rd64(s + S_A_SENT)
+                    st_a_bytes = rd64(s + S_A_BYTES)
+                    st_a_us = rd64(s + S_A_US)
+                    if want_sound != 0 {
+                        let why = sound_start(s, (want_sound & 2) != 0, (want_sound & 4) != 0)
+                        if why == "" {
+                            log(scratch, "sound from the Core Audio tap, ${if rd64(s + S_SOUND_OPUS) != 0 { "as Opus" } else { "uncompressed" }}${if rd64(s + S_TAP_MUTED) != 0 { ", this Mac itself muted meanwhile" } else { "" }}")
+                        } else {
+                            log(scratch, "no sound: $why")
+                        }
+                    }
                 } else {
-                    std.sys.Stdio.eprintln(failed)
+                    log(scratch, failed)
                     want_w = 0
                     wr64(s + S_PEER_SET, 0)
                 }
             }
         }
-        if run_w != 0 && now - st_at > 5000000 {
+        if show_stats && run_w != 0 && now - st_at > 5000000 {
             // The encoder thread only ever adds to its counters; the differences are this interval.
             let frames = rd64(s + S_FRAMES) - st_frames
             if frames > 0 {
                 let tenth_s = (now - st_at) / 100000
                 std.sys.Stdio.eprintln("send: ${tenths(frames * 100 / tenth_s)} fps, ${(rd64(s + S_BYTES) - st_bytes) * 8 / (tenth_s * 100)} kbps, display->captured ${ms((rd64(s + S_DELIVER_US) - st_deliver) / frames)} ms, captured->encoded ${ms((rd64(s + S_ENCODE_US) - st_encode) / frames)} ms, encoded->sent ${ms((rd64(s + S_SEND_US) - st_send) / frames)} ms")
             }
+            let blocks = rd64(s + S_A_BLOCKS) - st_a_blocks
+            if blocks > 0 {
+                let tenth_s = (now - st_at) / 100000
+                std.sys.Stdio.eprintln("sound: ${tenths(blocks * 100 / tenth_s)} blocks/s of ${(rd64(s + S_A_FRAMES) - st_a_frames) / blocks} frames from the Core Audio tap, loudest sample ${rd64(s + S_A_PEAK)} of 32767; sent ${(rd64(s + S_A_SENT) - st_a_sent) * 10 / tenth_s} datagrams/s, ${(rd64(s + S_A_BYTES) - st_a_bytes) * 8 / (tenth_s * 100)} kbps, ${(rd64(s + S_A_US) - st_a_us) / blocks} us of work per block")
+            }
+            wr64(s + S_A_PEAK, 0)
+            st_a_blocks = rd64(s + S_A_BLOCKS)
+            st_a_frames = rd64(s + S_A_FRAMES)
+            st_a_sent = rd64(s + S_A_SENT)
+            st_a_bytes = rd64(s + S_A_BYTES)
+            st_a_us = rd64(s + S_A_US)
             st_frames = rd64(s + S_FRAMES)
             st_deliver = rd64(s + S_DELIVER_US)
             st_encode = rd64(s + S_ENCODE_US)
