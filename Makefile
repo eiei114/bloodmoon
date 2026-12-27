@@ -35,7 +35,10 @@ $(OUT)/libskshim.a: $(SHIM_OBJS)
 	rm -f $@ && ar rcs $@ $^
 
 # Crypto and clocks only: what the launcher UI needs to ask a host whether it is up.
-$(OUT)/libskcore.a: $(OUT)/sk_common.o $(OUT)/monocypher.o
+$(OUT)/sk_monitor.o: shim/sk_monitor.c shim/sk_shim.h | $(OUT)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUT)/libskcore.a: $(OUT)/sk_common.o $(OUT)/monocypher.o $(OUT)/sk_monitor.o
 	rm -f $@ && ar rcs $@ $^
 
 capdump: $(OUT)/libskshim.a tools/capdump.c

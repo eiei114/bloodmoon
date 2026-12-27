@@ -16,6 +16,21 @@ uint64_t sk_now_us(void);  // wall clock, microseconds
 uint64_t sk_mono_us(void); // monotonic, microseconds
 int sk_random(uint8_t *buf, size_t n);
 
+// ---- host monitor and hand-over (launcher UI; in libskcore only) ----
+// Text arguments are (pointer, length) pairs, not C strings, so every language can pass its own strings.
+// Loads the key (empty path = ~/.config/sakusaku/key) and opens a socket. 0 = ok.
+int sk_mon_open(const uint8_t *key_path, size_t key_path_len);
+// Asks the host in slot 0..31 whether it is up. host_port is "host" or "host:port". Never waits for the answer.
+void sk_mon_ping(int slot, const uint8_t *host_port, size_t host_port_len);
+// Collects answers that arrived. One record per answer:
+// slot u8 | busy u8 | display width u16 | display height u16 | name length u8 | 0 | name (64 bytes).
+#define SK_MON_RECORD_SIZE 72
+int sk_mon_poll(uint8_t *out, size_t cap_bytes);
+void sk_sleep_ms(int ms);
+// Replaces this process with another program. args holds argv, each entry ending in a NUL byte.
+// Returns only on failure.
+int sk_exec(const uint8_t *path, size_t path_len, const uint8_t *args, size_t len);
+
 // ---- sender (macOS) ----
 int sk_cap_start(int width, int height, int fps, int bitrate_kbps);
 // Blocks up to timeout_ms for the next encoded frame (HEVC Annex B access unit).

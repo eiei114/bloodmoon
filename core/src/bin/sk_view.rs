@@ -82,19 +82,32 @@ mod linux {
         }
     }
 
+    /// Ends the viewer. When the launcher started it (--return), the launcher takes the process back,
+    /// on the app list of the same PC; otherwise the process exits with `code`.
+    fn finish(code: i32) -> ! {
+        let back = arg("--return", "");
+        if !back.is_empty() {
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new(&back).arg("--back").arg(arg("--return-arg", "0")).exec();
+            eprintln!("{back}: {err}");
+        }
+        std::process::exit(code)
+    }
+
     pub fn run() {
-        let key = load_key(&arg("--key", &default_key_path())).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2) });
-        let host = arg("--host", "192.168.0.16:47810");
+        let key = load_key(&arg("--key", &default_key_path())).unwrap_or_else(|e| { eprintln!("{e}"); finish(2) });
+        let mut host = arg("--host", "192.168.0.16:47810");
+        if !host.contains(':') { host.push_str(":47810"); }
         let (ww, wh) = parse_size(&arg("--window", "1024x666"));
         let (sw, sh) = parse_size(&arg("--size", "1280x832"));
         let params = Params { width: sw as u16, height: sh as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps") };
         let use_vaapi = (arg("--decoder", "vaapi") == "vaapi") as i32;
         let show_stats = flag("--stats");
         let sock = UdpSocket::bind("0.0.0.0:0").expect("bind");
-        sock.connect(&host).unwrap_or_else(|e| { eprintln!("{host}: {e}"); std::process::exit(2) });
+        sock.connect(&host).unwrap_or_else(|e| { eprintln!("{host}: {e}"); finish(2) });
         sock.set_nonblocking(true).unwrap();
         let title = CString::new(arg("--title", "sakusaku")).unwrap();
-        if unsafe { sk_win_open2(ww, wh, title.as_ptr(), flag("--fullscreen") as i32) } != 0 || unsafe { sk_dec_open(use_vaapi) } != 0 { std::process::exit(1); }
+        if unsafe { sk_win_open2(ww, wh, title.as_ptr(), flag("--fullscreen") as i32) } != 0 || unsafe { sk_dec_open(use_vaapi) } != 0 { finish(1); }
 
         let sealer = Arc::new(Mutex::new(Sealer::new(key, DIR_TO_SENDER)));
         let stats = Arc::new(Stats::default());
@@ -173,5 +186,6 @@ mod linux {
         stop.store(true, Ordering::Relaxed);
         let _ = net.join();
         unsafe { sk_close() };
+        finish(0)
     }
 }
