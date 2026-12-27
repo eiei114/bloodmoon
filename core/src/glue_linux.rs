@@ -228,6 +228,8 @@ pub struct Window {
     swallow: i32,
     wheel: (f32, f32),
     wl_fd: c_int,
+    display: *mut c_void,
+    feedback: Option<Feedback>,
 }
 
 unsafe fn shader(kind: u32, source: &str) -> Result<u32, String> {
@@ -296,6 +298,7 @@ impl Window {
                 shown: None, queue: Vec::with_capacity(64), picture: (0, 0), dst: (0.0, 0.0, 1.0, 1.0),
                 fullscreen: false, grab: false, swallow: -1, wheel: (0.0, 0.0),
                 wl_fd: if display.is_null() { -1 } else { wl_display_get_fd(display) },
+                display, feedback: None,
             };
             if fullscreen { SDL_SetWindowFullscreen(win, true); w.fullscreen = true; }
             w.layout();
@@ -373,6 +376,23 @@ impl Window {
             if dx != 0 || dy != 0 { self.push(IN_WHEEL, 0, 0, dx, dy); }
         }
         false
+    }
+
+    /// Starts asking the compositor when each picture reaches the screen. False when it cannot tell.
+    pub fn enable_feedback(&mut self) -> bool {
+        unsafe {
+            let surface = SDL_GetPointerProperty(SDL_GetWindowProperties(self.win), c"SDL.window.wayland.surface".as_ptr(), null_mut());
+            self.feedback = Feedback::connect(self.display, surface);
+        }
+        self.feedback.is_some()
+    }
+
+    /// What the compositor reported since the last call.
+    pub fn take_feedback(&mut self) -> FeedbackStats {
+        match &self.feedback {
+            Some(fb) => unsafe { std::mem::take(&mut *fb.stats) },
+            None => FeedbackStats::default(),
+        }
     }
 
     /// The Wayland connection's descriptor, for sleeping on window events and the network at once (-1 = unknown).
@@ -455,6 +475,7 @@ impl Window {
             // OpenGL counts rows from the bottom.
             glViewport((self.dst.0 * sx) as i32, ph - ((self.dst.1 + self.dst.3) * sy) as i32, (self.dst.2 * sx) as i32, (self.dst.3 * sy) as i32);
             glDrawArrays(0x0005, 0, 4);
+            if let Some(fb) = &self.feedback { fb.request(); }
             SDL_GL_SwapWindow(self.win);
             for image in images { if !image.is_null() { eglDestroyImage(dpy, image); } }
             // The surface stays alive until the next picture replaces it on screen.
@@ -466,5 +487,115 @@ impl Window {
     pub fn close(mut self) {
         self.shown = None;
         unsafe { SDL_DestroyWindow(self.win); SDL_Quit(); }
+    }
+}
+
+// ---- when a frame actually reaches the screen (Wayland wp_presentation) ----
+// Asked for only with --stats. The compositor reports, for each swap, the moment the picture went
+// out to the display, whether that waited for the display's refresh, and whether the window's own
+// buffer was scanned out directly.
+
+#[repr(C)]
+struct WlMessage { name: *const c_char, signature: *const c_char, types: *const *const WlInterface }
+#[repr(C)]
+struct WlInterface { name: *const c_char, version: c_int, method_count: c_int, methods: *const WlMessage, event_count: c_int, events: *const WlMessage }
+
+extern "C" {
+    static wl_registry_interface: WlInterface;
+    static wl_surface_interface: WlInterface;
+    static wl_output_interface: WlInterface;
+    fn wl_proxy_marshal_flags(proxy: *mut c_void, opcode: u32, interface: *const WlInterface, version: u32, flags: u32, ...) -> *mut c_void;
+    fn wl_proxy_add_listener(proxy: *mut c_void, implementation: *const c_void, data: *mut c_void) -> c_int;
+    fn wl_proxy_get_version(proxy: *mut c_void) -> u32;
+    fn wl_proxy_destroy(proxy: *mut c_void);
+    fn wl_display_roundtrip(display: *mut c_void) -> c_int;
+}
+
+/// What the compositor reported since the last `take_feedback`.
+#[derive(Default)]
+pub struct FeedbackStats {
+    pub presented: u64,
+    /// Swaps that never reached the screen (a newer one replaced them).
+    pub discarded: u64,
+    /// Time from each swap to the screen, in microseconds.
+    pub delays: Vec<u32>,
+    /// When each picture reached the screen (monotonic clock, microseconds).
+    pub stamps: Vec<u64>,
+    /// Presentations that did not wait for the display's refresh (tearing).
+    pub unsynced: u64,
+    /// Presentations where the window's own buffer was scanned out, without compositing.
+    pub zero_copy: u64,
+}
+
+struct Feedback { presentation: *mut c_void, surface: *mut c_void, interface: *const WlInterface, listener: *const c_void, stats: *mut FeedbackStats }
+struct Pending { swap_us: u64, stats: *mut FeedbackStats }
+
+unsafe extern "C" fn on_global(data: *mut c_void, _registry: *mut c_void, name: u32, interface: *const c_char, _version: u32) {
+    if std::ffi::CStr::from_ptr(interface).to_bytes() == b"wp_presentation" { *(data as *mut u32) = name; }
+}
+unsafe extern "C" fn on_global_remove(_data: *mut c_void, _registry: *mut c_void, _name: u32) {}
+unsafe extern "C" fn on_sync_output(_data: *mut c_void, _fb: *mut c_void, _output: *mut c_void) {}
+unsafe extern "C" fn on_presented(data: *mut c_void, fb: *mut c_void, sec_hi: u32, sec_lo: u32, nsec: u32, _refresh: u32, _seq_hi: u32, _seq_lo: u32, flags: u32) {
+    let p = Box::from_raw(data as *mut Pending);
+    let at = (((sec_hi as u64) << 32) | sec_lo as u64) * 1_000_000 + nsec as u64 / 1000;
+    let s = &mut *p.stats;
+    let delay = at.saturating_sub(p.swap_us);
+    s.presented += 1; s.delays.push(delay.min(u32::MAX as u64) as u32); s.stamps.push(at);
+    if flags & 1 == 0 { s.unsynced += 1; }
+    if flags & 8 != 0 { s.zero_copy += 1; }
+    wl_proxy_destroy(fb);
+}
+unsafe extern "C" fn on_discarded(data: *mut c_void, fb: *mut c_void) {
+    let p = Box::from_raw(data as *mut Pending);
+    (*p.stats).discarded += 1;
+    wl_proxy_destroy(fb);
+}
+
+impl Feedback {
+    /// None when the compositor has no wp_presentation, or the window is not on Wayland.
+    unsafe fn connect(display: *mut c_void, surface: *mut c_void) -> Option<Feedback> {
+        if display.is_null() || surface.is_null() { return None; }
+        fn leak<T>(v: T) -> *const T { Box::leak(Box::new(v)) }
+        let none = leak([null::<WlInterface>(); 7]) as *const *const WlInterface;
+        // The two interfaces of the protocol, as wayland-scanner would describe them.
+        let feedback = Box::leak(Box::new(WlInterface { name: c"wp_presentation_feedback".as_ptr(), version: 1, method_count: 0, methods: null(), event_count: 3, events: null() }));
+        feedback.events = leak([
+            WlMessage { name: c"sync_output".as_ptr(), signature: c"o".as_ptr(), types: leak([&raw const wl_output_interface]) as *const *const WlInterface },
+            WlMessage { name: c"presented".as_ptr(), signature: c"uuuuuuu".as_ptr(), types: none },
+            WlMessage { name: c"discarded".as_ptr(), signature: c"".as_ptr(), types: none },
+        ]) as *const WlMessage;
+        let feedback = feedback as *const WlInterface;
+        let presentation = leak(WlInterface {
+            name: c"wp_presentation".as_ptr(), version: 1,
+            method_count: 2,
+            methods: leak([
+                WlMessage { name: c"destroy".as_ptr(), signature: c"".as_ptr(), types: none },
+                WlMessage { name: c"feedback".as_ptr(), signature: c"on".as_ptr(), types: leak([&raw const wl_surface_interface, feedback]) as *const *const WlInterface },
+            ]) as *const WlMessage,
+            event_count: 1,
+            events: leak([WlMessage { name: c"clock_id".as_ptr(), signature: c"u".as_ptr(), types: none }]) as *const WlMessage,
+        });
+        let registry = wl_proxy_marshal_flags(display, 1, &raw const wl_registry_interface, wl_proxy_get_version(display), 0, null_mut::<c_void>());
+        if registry.is_null() { return None; }
+        let mut name = 0u32;
+        wl_proxy_add_listener(registry, leak([on_global as *const c_void, on_global_remove as *const c_void]) as *const c_void, &mut name as *mut u32 as *mut c_void);
+        wl_display_roundtrip(display);
+        if name == 0 { wl_proxy_destroy(registry); return None; }
+        let bound = wl_proxy_marshal_flags(registry, 0, presentation, 1, 0, name, c"wp_presentation".as_ptr(), 1u32, null_mut::<c_void>());
+        wl_proxy_destroy(registry);
+        if bound.is_null() { return None; }
+        Some(Feedback {
+            presentation: bound, surface, interface: feedback,
+            listener: leak([on_sync_output as *const c_void, on_presented as *const c_void, on_discarded as *const c_void]) as *const c_void,
+            stats: Box::leak(Box::new(FeedbackStats::default())),
+        })
+    }
+
+    /// Call right before the swap whose way to the screen should be reported.
+    unsafe fn request(&self) {
+        let fb = wl_proxy_marshal_flags(self.presentation, 1, self.interface, 1, 0, self.surface, null_mut::<c_void>());
+        if fb.is_null() { return; }
+        let pending = Box::into_raw(Box::new(Pending { swap_us: sk_mono_us(), stats: self.stats }));
+        wl_proxy_add_listener(fb, self.listener, pending as *mut c_void);
     }
 }

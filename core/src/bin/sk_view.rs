@@ -103,6 +103,10 @@ mod linux {
         sock.set_nonblocking(true).unwrap();
         mark_interactive(sock.as_raw_fd());
         let mut win = Window::open(ww, wh, &arg("--title", "sakusaku"), flag("--fullscreen")).unwrap_or_else(|e| { eprintln!("{e}"); finish(1) });
+        let feedback = show_stats && win.enable_feedback();
+        let test_phase = std::env::var("SK_TEST_PHASE").is_ok();
+        let mut lcg = mono_us();
+        let refresh_hz: f64 = arg("--refresh", "60.001").parse().unwrap_or(60.0);
         let mut decoder = Decoder::open(arg("--decoder", "vaapi") == "vaapi").unwrap_or_else(|e| { eprintln!("{e}"); finish(1) });
 
         let mut sealer = Sealer::new(key, DIR_TO_SENDER);
@@ -152,6 +156,12 @@ mod linux {
                 rx.ask_key = false;
             }
             if let Some((pic, captured)) = pending.take() {
+                // Measurement aid: show each picture at a random moment of the refresh interval, so the
+                // average swap->screen time does not depend on how the stream happens to line up with the display.
+                if test_phase {
+                    lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    std::thread::sleep(std::time::Duration::from_micros((lcg >> 33) % 16_667));
+                }
                 st_pres += win.present(pic) as u64;
                 st_shown += 1; st_shown_age += now_us().saturating_sub(captured);
             }
@@ -196,6 +206,22 @@ mod linux {
                     eprintln!("view: {:.1} fps decoded, {:.1} fps shown, lost {}, display->decoded {:.2} ms, display->shown {:.2} ms (clock offset included), decode {:.2} ms, present {:.2} ms",
                         st_frames as f64 / 2.0, st_shown as f64 / 2.0, rx.lost, st_age as f64 / 1000.0 / st_frames as f64, st_shown_age as f64 / 1000.0 / st_shown as f64,
                         st_dec as f64 / 1000.0 / st_frames as f64, st_pres as f64 / 1000.0 / st_shown as f64);
+                }
+                if feedback {
+                    let mut f = win.take_feedback();
+                    if f.presented > 0 {
+                        f.delays.sort_unstable();
+                        let at = |p: usize| f.delays[(f.delays.len() * p / 100).min(f.delays.len() - 1)] as f64 / 1000.0;
+                        // Pictures that went out on the display's refresh are a whole number of refresh
+                        // intervals apart; a torn picture goes out in between.
+                        let period = 1_000_000.0 / refresh_hz;
+                        let steps = f.stamps.windows(2).map(|w| (w[1] - w[0]) as f64).filter(|d| *d > 0.0);
+                        let (mut on_grid, mut total) = (0u32, 0u32);
+                        for d in steps { let r = d % period; total += 1; if r.min(period - r) < 400.0 { on_grid += 1; } }
+                        let mean = f.delays.iter().map(|d| *d as f64).sum::<f64>() / f.delays.len() as f64 / 1000.0;
+                        eprintln!("screen: swap->screen mean {mean:.1} ms, median {:.1} ms (fastest {:.1}, 90% within {:.1}, slowest {:.1}), {} shown, {} replaced before showing, {}% on the refresh grid, {}% direct scanout",
+                            at(50), at(0), at(90), at(100), f.presented, f.discarded, if total > 0 { on_grid * 100 / total } else { 0 }, f.zero_copy * 100 / f.presented);
+                    }
                 }
                 (st_frames, st_shown, st_age, st_shown_age, st_dec, st_pres, st_at) = (0, 0, 0, 0, 0, 0, now);
                 rx.lost = 0;
