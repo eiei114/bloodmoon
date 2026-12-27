@@ -5,3 +5,6 @@ target/
 blood/vendor/lib/
 blood/bin/
 ui-blood/bin/
+view-blood/bin/
+view-blood/vendor/lib/
+view-blood/consts.blood

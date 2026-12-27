@@ -1,0 +1,302 @@
+namespace skview
+
+// sk-view in Blood: the stream window. Ported from core/src/bin/sk_view.rs, with one change in shape:
+// there is no network thread. One thread sleeps until the socket or the window has something, then
+// handles both, so a decoded picture goes to the screen without a hand-over between threads.
+
+/// Reassembly of the frame being received.
+pub struct Rx {
+    frame: Vec<u8>
+    seen: Vec<bool>
+    cur_id: u32 = 0u32
+    cur_cnt: u64 = 0
+    cur_got: u64 = 0
+    cur_len: u64 = 0
+    cur_key: bool = false
+    cur_capture: u64 = 0
+    last_done: u32 = 0u32
+    need_key: bool = true
+    /// Set when a frame arrived that cannot be decoded until the sender sends a keyframe.
+    ask_key: bool = false
+    sender_session: u32 = 0u32
+    sender_counter: u64 = 0
+    lost: u64 = 0
+}
+
+/// Files one video datagram. Returns the length of a frame that is complete and can be decoded, or 0.
+pub fn Rx.take(mut rx: Rx, o: Opened, plain: Vec<u8>) -> u64 {
+    if o.kind != T_VIDEO || o.len < VIDEO_HDR { return 0 }
+    if o.session != rx.sender_session {
+        rx.sender_session = o.session
+        rx.sender_counter = 0
+        rx.last_done = 0u32
+        rx.need_key = true
+        rx.cur_cnt = 0
+    }
+    // Reordering inside a frame is fine; only reject exact replays of old traffic.
+    if o.counter + 4096 < rx.sender_counter { return 0 }
+    rx.sender_counter = std.num.max(rx.sender_counter, o.counter)
+    let id = get_u32(plain, 0)
+    let idx = get_u16(plain, 4)
+    let cnt = get_u16(plain, 6)
+    let is_key = (plain[8] & 1u8) != 0u8
+    let payload = o.len - VIDEO_HDR
+    if cnt == 0 || idx >= cnt || cnt > rx.seen.len() || payload > CHUNK { return 0 }
+    if id != rx.cur_id || rx.cur_cnt == 0 {
+        if id <= rx.last_done && rx.last_done != 0u32 { return 0 } // late packet of a finished frame
+        if rx.cur_cnt != 0 && rx.cur_got < rx.cur_cnt {
+            rx.lost = rx.lost + 1
+            rx.need_key = true
+        }
+        rx.cur_id = id
+        rx.cur_cnt = cnt
+        rx.cur_got = 0
+        rx.cur_len = 0
+        rx.cur_key = is_key
+        rx.cur_capture = get_u64(plain, 12)
+        for i in 0..cnt { rx.seen[i] = false }
+        if rx.frame.len() < cnt * CHUNK { rx.frame.resize_u8(cnt * CHUNK, 0u8) }
+    }
+    if rx.seen[idx] { return 0 }
+    rx.seen[idx] = true
+    rx.frame.copy_from_slice(idx * CHUNK, plain, VIDEO_HDR, payload)
+    if idx == cnt - 1 { rx.cur_len = idx * CHUNK + payload }
+    rx.cur_got = rx.cur_got + 1
+    if rx.cur_got < rx.cur_cnt { return 0 }
+
+    let gap = rx.last_done != 0u32 && id != rx.last_done.wrapping_add(1u32)
+    rx.last_done = id
+    rx.cur_cnt = 0
+    if gap && !rx.cur_key {
+        rx.lost = rx.lost + 1
+        rx.need_key = true
+    }
+    if rx.need_key && !rx.cur_key {
+        rx.ask_key = true
+        return 0
+    }
+    rx.need_key = false
+    rx.cur_len
+}
+
+priv fn left(deadline_us: u64, elapsed_us: u64) -> u64 {
+    if elapsed_us >= deadline_us { 0 } else { deadline_us - elapsed_us }
+}
+
+priv fn tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
+
+priv fn send(sock: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {
+    let _ = try { std.sys.Net.send(sock, bytes)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Ends the viewer. When the launcher started it (--return), the launcher takes the process back,
+/// on the app list of the same PC; otherwise the process exits with `code`.
+priv fn finish(args: Vec<str>, code: u8) -> u8 needs { Core, std.sys.Stdio } {
+    let back = arg(args, "--return", "")
+    if back.len() > 0 {
+        let packed = std.bytes.Bytes.with_capacity(128)
+        packed.push_str("sakusaku")
+        packed.push_byte(0u8)
+        packed.push_str("--back")
+        packed.push_byte(0u8)
+        packed.push_str(arg(args, "--return-arg", "0"))
+        packed.push_byte(0u8)
+        let r = Core.exec(back, packed.view_of())
+        std.sys.Stdio.eprintln("$back: could not start (error ${r})")
+    }
+    code
+}
+
+priv fn stream(args: Vec<str>, key: Vec<u8>, host: std.sys.SocketAddr) -> u8
+    needs { Core, Sdl, Gl, Egl, EglCall, Wl, Av, Mem, std.Unsafe, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError, GlueError } {
+    let size = parse_size(arg(args, "--size", "1280x832"), 1280, 832)
+    let window = parse_size(arg(args, "--window", "1024x666"), 1024, 666)
+    let fps = std.num.parse_u64(arg(args, "--fps", "60")) ?? 60
+    let kbps = std.num.parse_u64(arg(args, "--kbps", "10000")) ?? 10000
+    let show_stats = flag(args, "--stats")
+
+    let sock = std.sys.dial_udp(host)?
+    defer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true)?
+    let win = Window.open(window.0.to_i32(), window.1.to_i32(), arg(args, "--title", "sakusaku"), flag(args, "--fullscreen"), (std.os.env("SK_NO_HIDPI") ?? "") == "")?
+    let dec = Decoder.open(arg(args, "--decoder", "vaapi") == "vaapi", (std.os.env("SK_NO_ZERO_COPY") ?? "") == "")?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if win.wl_fd >= 0 { std.sys.Poll.register(mut poller, win.wl_fd, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))? }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8)
+
+    let sealer = Sealer.new(key, DIR_TO_SENDER)
+    let rx = Rx { frame: Vec.filled<u8>(1048576, 0u8), seen: Vec.filled<bool>(4096, false) }
+    let dgram = std.bytes.Bytes.with_capacity(2048)
+    let plain: Vec<u8> = Vec.filled<u8>(MAX_DGRAM + 64, 0u8)
+    let out: Vec<u8> = Vec.filled<u8>(8 + INPUT_WINDOW * EVENT + HDR + TAG + 16, 0u8)
+    let msg: Vec<u8> = Vec.filled<u8>(8 + INPUT_WINDOW * EVENT, 0u8)
+    let empty: Vec<u8> = Vec.new<u8>()
+    let hello: Vec<u8> = Vec.filled<u8>(28, 0u8)
+    hello.copy_from_slice(0, b"SAKUSAKU", 0, 8)
+    hello.put_u16_le(16, size.0.to_u16())
+    hello.put_u16_le(18, size.1.to_u16())
+    hello.put_u16_le(20, fps.to_u16())
+    hello.put_u32_le(22, kbps.to_u32())
+    // The last 16 input events, oldest first: every input datagram repeats them.
+    let recent = std.bytes.Bytes.with_capacity(INPUT_WINDOW * EVENT * 2)
+    let seq: u32 = 0u32
+    let repeats: u64 = 0
+    let last_input: u64 = 0
+    let last_hello: u64 = 0
+    let last_idr: u64 = 0
+    let pending = Picture { frame: 0, width: 0, height: 0, format: 0 }
+    let st_frames: u64 = 0
+    let st_shown: u64 = 0
+    let st_age: u64 = 0
+    let st_dec: u64 = 0
+    let st_pres: u64 = 0
+    let st_shown_age: u64 = 0
+    let pending_capture: u64 = 0
+    let st_at: u64 = Core.mono_us()
+
+    while true {
+        let now = Core.mono_us()
+
+        // The network: file every datagram that has arrived, decode the frames they complete.
+        while true {
+            dgram.clear()
+            let got = try { std.sys.Net.recv_upto(sock, mut dgram, 2048)? } catch { std.sys.IoError { .. } => 0 }
+            if got == 0 { break }
+            let Option.Some(o) = open(key, DIR_TO_VIEWER, dgram.view_of(), mut plain) else { continue }
+            let len = rx.take(o, plain)
+            if len == 0 { continue }
+            let t0 = Core.mono_us()
+            match dec.decode(rx.frame[0..len]) {
+                .Failed => { rx.need_key = true }
+                .More => {}
+                .Shown(pic) => {
+                    // A picture that was still waiting is skipped: only the newest goes on screen.
+                    if pending.frame != 0 { drop_picture(pending) }
+                    pending = pic
+                    pending_capture = rx.cur_capture
+                    st_frames = st_frames + 1
+                    st_dec = st_dec + (Core.mono_us() - t0)
+                    let wall = Core.now_us()
+                    if wall > rx.cur_capture { st_age = st_age + (wall - rx.cur_capture) }
+                }
+            }
+        }
+        if rx.ask_key {
+            if now - last_idr > 100000 {
+                let n = sealer.seal(T_IDR, empty, mut out)
+                send(sock, out[0..n])
+                last_idr = now
+            }
+            rx.ask_key = false
+        }
+        if pending.frame != 0 {
+            st_pres = st_pres + win.present(pending)
+            st_shown = st_shown + 1
+            let wall = Core.now_us()
+            if wall > pending_capture { st_shown_age = st_shown_age + (wall - pending_capture) }
+            pending = Picture { frame: 0, width: 0, height: 0, format: 0 }
+        }
+
+        // The window: keyboard and mouse go out at once, and again twice in case a datagram is lost.
+        let quit = win.pump()
+        let fresh = win.queue.len() / EVENT
+        if fresh > 0 {
+            let at: u64 = 0
+            while at < fresh {
+                let n = std.num.min(fresh - at, INPUT_WINDOW)
+                recent.push_bytes(win.queue[at * EVENT..(at + n) * EVENT])
+                if recent.len() > INPUT_WINDOW * EVENT { recent.consume(recent.len() - INPUT_WINDOW * EVENT) }
+                seq = seq + n.to_u32()
+                let count = recent.len() / EVENT
+                msg.put_u32_le(0, seq + 1u32 - count.to_u32())
+                msg[4] = count.to_u8()
+                msg.copy_from_slice(8, recent.view_of(), 0, recent.len())
+                let len = sealer.seal(T_INPUT, msg[0..8 + recent.len()], mut out)
+                send(sock, out[0..len])
+                at = at + n
+            }
+            win.queue.clear()
+            repeats = 2
+            last_input = now
+        } else if repeats > 0 && now - last_input >= 8000 {
+            let count = recent.len() / EVENT
+            msg.put_u32_le(0, seq + 1u32 - count.to_u32())
+            msg[4] = count.to_u8()
+            msg.copy_from_slice(8, recent.view_of(), 0, recent.len())
+            let len = sealer.seal(T_INPUT, msg[0..8 + recent.len()], mut out)
+            send(sock, out[0..len])
+            repeats = repeats - 1
+            last_input = now
+        }
+        if quit {
+            let n = sealer.seal(T_BYE, empty, mut out)
+            send(sock, out[0..n])
+            break
+        }
+        if now - last_hello > 500000 {
+            hello.put_u64_le(8, Core.now_us())
+            let n = sealer.seal(T_HELLO, hello, mut out)
+            send(sock, out[0..n])
+            last_hello = now
+        }
+        if show_stats && now - st_at > 2000000 {
+            if st_frames > 0 && st_shown > 0 {
+                std.sys.Stdio.eprintln("view: ${tenths(st_frames * 5)} fps decoded, ${tenths(st_shown * 5)} fps shown, lost ${rx.lost}, display->decoded ${ms(st_age / st_frames)} ms, display->shown ${ms(st_shown_age / st_shown)} ms (clock offset included), decode ${ms(st_dec / st_frames)} ms, present ${ms(st_pres / st_shown)} ms")
+            }
+            st_frames = 0
+            st_shown = 0
+            st_age = 0
+            st_dec = 0
+            st_pres = 0
+            st_shown_age = 0
+            rx.lost = 0
+            st_at = now
+        }
+
+        // Sleep until the socket or the window has something, or a timer is due.
+        let wait_us = std.num.min(left(500000, now - last_hello), 100000)
+        if repeats > 0 { wait_us = std.num.min(wait_us, left(8000, now - last_input)) }
+        events.clear()
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000))? } catch { std.sys.IoError { .. } => 0 }
+    }
+    win.close()
+    0u8
+}
+
+pub fn main() -> u8 {
+    // EglCall calls a raw address, so it is provided inside a block that already holds std.Unsafe.
+    provide { std.sys.Host, std.Unsafe, Core, Sdl, Gl, Egl, Wl, Av, Mem } {
+        provide { EglCall } {
+            let args = std.os.args()
+            let home = std.os.env("HOME") ?? ""
+            let key_path = arg(args, "--key", "$home/.config/sakusaku/key")
+            let key = try { load_key(key_path)? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("$key_path: missing, or not 64 hex characters")
+                    return finish(args, 2u8)
+                }
+            }
+            let host = arg(args, "--host", "192.168.0.16:47810")
+            if !host.contains(":") { host.push(":47810") }
+            let addr = try { std.sys.SocketAddr.parse(host)? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("$host: not an address (this viewer takes numeric addresses)")
+                    return finish(args, 2u8)
+                }
+            }
+            let code = try { stream(args, key, addr)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("$host: network error")
+                    1u8
+                }
+                GlueError { what } => {
+                    std.sys.Stdio.eprintln("sk-view: $what")
+                    1u8
+                }
+            }
+            finish(args, code)
+        }
+    }
+}

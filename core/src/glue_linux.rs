@@ -4,11 +4,11 @@
 //!     (one image for luma, one for chroma) and a small shader does the colour conversion. The C
 //!     version read every frame back to RAM and uploaded it again as a texture.
 //!   * Numbers from the SDL3 and FFmpeg headers come from tools/gen-ffi.c at build time.
+//! Round 3 (back from Blood): one thread. The window exposes the Wayland connection so the caller
+//! can sleep on it together with the socket, and a picture goes from decode to screen directly.
 #![allow(non_snake_case, non_upper_case_globals, clippy::missing_safety_doc)]
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
 
 #[allow(dead_code)]
 mod k { include!(concat!(env!("OUT_DIR"), "/ffi_consts.rs")); }
@@ -36,10 +36,15 @@ extern "C" {
     fn SDL_GetWindowSizeInPixels(window: *mut c_void, w: *mut c_int, h: *mut c_int) -> bool;
     fn SDL_SetWindowFullscreen(window: *mut c_void, fullscreen: bool) -> bool;
     fn SDL_SetWindowKeyboardGrab(window: *mut c_void, grabbed: bool) -> bool;
-    fn SDL_WaitEventTimeout(event: *mut u8, timeout_ms: i32) -> bool;
+    fn SDL_PumpEvents();
+    fn SDL_GetWindowProperties(window: *mut c_void) -> u32;
+    fn SDL_GetPointerProperty(props: u32, name: *const c_char, fallback: *mut c_void) -> *mut c_void;
     fn SDL_PollEvent(event: *mut u8) -> bool;
-    fn SDL_RegisterEvents(count: c_int) -> u32;
-    fn SDL_PushEvent(event: *mut u8) -> bool;
+}
+
+#[link(name = "wayland-client")]
+extern "C" {
+    fn wl_display_get_fd(display: *mut c_void) -> c_int;
 }
 
 #[link(name = "avcodec")]
@@ -130,20 +135,15 @@ unsafe fn rd_f32(p: *const u8, off: i64) -> f32 { (p.offset(off as isize) as *co
 
 fn sdl_error() -> String { unsafe { std::ffi::CStr::from_ptr(SDL_GetError()).to_string_lossy().into_owned() } }
 
-/// A decoded picture on its way from the network thread to the window.
-struct Picture { frame: *mut u8, width: i32, height: i32, format: i32 }
-unsafe impl Send for Picture {}
+/// A decoded picture, on its way to the window.
+pub struct Picture { frame: *mut u8, width: i32, height: i32, format: i32 }
 impl Drop for Picture {
     fn drop(&mut self) { unsafe { av_frame_free(&mut self.frame) } }
 }
 
-static READY: Mutex<Option<Picture>> = Mutex::new(None);
-static WAKE: AtomicU32 = AtomicU32::new(0);
-
-// ---- decode (network thread) ----
+// ---- decode ----
 
 pub struct Decoder { ctx: *mut u8, pkt: *mut u8, frame: *mut u8, input: Vec<u8>, zero_copy: bool }
-unsafe impl Send for Decoder {}
 
 impl Decoder {
     pub fn open(use_vaapi: bool) -> Result<Decoder, String> {
@@ -171,9 +171,8 @@ impl Decoder {
         }
     }
 
-    /// Decodes one access unit and parks the picture for the window. Ok(true) = a picture is waiting,
-    /// Ok(false) = the decoder wants more data, Err = ask the sender for a keyframe.
-    pub fn decode(&mut self, data: &[u8]) -> Result<bool, ()> {
+    /// Decodes one access unit. Ok(None) = the decoder wants more data, Err = ask the sender for a keyframe.
+    pub fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>, ()> {
         unsafe {
             let pad = k::AV_INPUT_BUFFER_PADDING_SIZE as usize;
             self.input.clear();
@@ -183,7 +182,7 @@ impl Decoder {
             wr_i32(self.pkt, k::PKT_SIZE, data.len() as i32);
             if avcodec_send_packet(self.ctx, self.pkt) < 0 { return Err(()); }
             let r = avcodec_receive_frame(self.ctx, self.frame);
-            if r == k::AVERROR_EAGAIN as c_int { return Ok(false); }
+            if r == k::AVERROR_EAGAIN as c_int { return Ok(None); }
             if r < 0 { return Err(()); }
             let (w, h, format) = (rd_i32(self.frame, k::FRAME_WIDTH), rd_i32(self.frame, k::FRAME_HEIGHT), rd_i32(self.frame, k::FRAME_FORMAT));
             let mut out = av_frame_alloc();
@@ -204,17 +203,12 @@ impl Decoder {
                 av_frame_move_ref(out, self.frame);
             }
             av_frame_unref(self.frame);
-            // A picture nobody showed yet is simply replaced by the newer one.
-            *READY.lock().unwrap() = Some(Picture { frame: out, width: w, height: h, format: out_format });
-            let mut wake = [0u8; 128];
-            wake[..4].copy_from_slice(&WAKE.load(Ordering::Relaxed).to_le_bytes());
-            SDL_PushEvent(wake.as_mut_ptr());
-            Ok(true)
+            Ok(Some(Picture { frame: out, width: w, height: h, format: out_format }))
         }
     }
 }
 
-// ---- window, input and drawing (main thread) ----
+// ---- window, input and drawing ----
 
 const VERTEX: &str = "#version 300 es\nin vec2 pos; in vec2 uv; out vec2 v;\nvoid main() { v = uv; gl_Position = vec4(pos, 0.0, 1.0); }\n";
 // BT.709, limited range. mode 0: chroma interleaved in one texture (NV12). mode 1: three planes (I420).
@@ -233,6 +227,7 @@ pub struct Window {
     grab: bool,
     swallow: i32,
     wheel: (f32, f32),
+    wl_fd: c_int,
 }
 
 unsafe fn shader(kind: u32, source: &str) -> Result<u32, String> {
@@ -295,11 +290,12 @@ impl Window {
             glClearColor(0.0, 0.0, 0.0, 1.0);
             glClear(0x4000);
             SDL_GL_SwapWindow(win);
-            WAKE.store(SDL_RegisterEvents(1), Ordering::Relaxed);
+            let display = SDL_GetPointerProperty(SDL_GetWindowProperties(win), c"SDL.window.wayland.display".as_ptr(), null_mut());
             let mut w = Window {
                 win, textures, mode_uniform, image_target: std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, *mut c_void)>(target),
                 shown: None, queue: Vec::with_capacity(64), picture: (0, 0), dst: (0.0, 0.0, 1.0, 1.0),
                 fullscreen: false, grab: false, swallow: -1, wheel: (0.0, 0.0),
+                wl_fd: if display.is_null() { -1 } else { wl_display_get_fd(display) },
             };
             if fullscreen { SDL_SetWindowFullscreen(win, true); w.fullscreen = true; }
             w.layout();
@@ -379,28 +375,26 @@ impl Window {
         false
     }
 
-    /// Waits up to timeout_ms for something to do. Bits: 1 quit, 2 a picture is waiting, 4 input is waiting.
-    pub fn wait(&mut self, timeout_ms: i32) -> u32 {
-        let mut out = 0;
+    /// The Wayland connection's descriptor, for sleeping on window events and the network at once (-1 = unknown).
+    pub fn fd(&self) -> c_int { self.wl_fd }
+
+    /// Takes in every window event that has arrived. Returns true when the user asked to quit.
+    pub fn pump(&mut self) -> bool {
+        let mut quit = false;
         let mut e = [0u8; 128];
         unsafe {
-            if SDL_WaitEventTimeout(e.as_mut_ptr(), timeout_ms) {
-                loop {
-                    if self.handle(&e) { out |= 1; }
-                    if !SDL_PollEvent(e.as_mut_ptr()) { break; }
-                }
+            SDL_PumpEvents();
+            while SDL_PollEvent(e.as_mut_ptr()) {
+                if self.handle(&e) { quit = true; }
             }
         }
-        if READY.lock().unwrap().is_some() { out |= 2; }
-        if !self.queue.is_empty() { out |= 4; }
-        out
+        quit
     }
 
     pub fn take_input(&mut self) -> Vec<[u8; EVENT]> { std::mem::take(&mut self.queue) }
 
-    /// Shows the waiting picture. Returns the time it took in microseconds, or None when nothing was waiting.
-    pub fn present(&mut self) -> Option<u32> {
-        let pic = READY.lock().unwrap().take()?;
+    /// Shows a picture. Returns the time it took in microseconds.
+    pub fn present(&mut self, pic: Picture) -> u32 {
         unsafe {
             let t0 = sk_mono_us();
             if self.picture != (pic.width, pic.height) { self.picture = (pic.width, pic.height); self.layout(); }
@@ -465,13 +459,12 @@ impl Window {
             for image in images { if !image.is_null() { eglDestroyImage(dpy, image); } }
             // The surface stays alive until the next picture replaces it on screen.
             self.shown = Some(pic);
-            Some((sk_mono_us() - t0) as u32)
+            (sk_mono_us() - t0) as u32
         }
     }
 
     pub fn close(mut self) {
         self.shown = None;
-        *READY.lock().unwrap() = None;
         unsafe { SDL_DestroyWindow(self.win); SDL_Quit(); }
     }
 }

@@ -151,3 +151,9 @@ pub fn wait_readable(fd: c_int, timeout_ms: i32) {
     let mut p = PollFd { fd, events: 1, revents: 0 }; // POLLIN
     unsafe { poll(&mut p, 1, timeout_ms) };
 }
+
+/// Sleeps until either descriptor is readable or the timeout passes. A negative descriptor is ignored.
+pub fn wait_readable2(a: c_int, b: c_int, timeout_ms: i32) {
+    let mut p = [PollFd { fd: a, events: 1, revents: 0 }, PollFd { fd: b, events: 1, revents: 0 }];
+    unsafe { poll(p.as_mut_ptr(), 2, timeout_ms) };
+}

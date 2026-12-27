@@ -1,0 +1,542 @@
+namespace skview
+
+// Linux viewer glue in Blood: the SDL3 window, input capture, HEVC decode, and the picture on screen.
+// Ported from core/src/glue_linux.rs. The picture never passes through main memory: the VAAPI surface
+// goes to OpenGL as dmabufs (one image for luma, one for chroma) and a shader converts the colours.
+// C pointers are plain u64 addresses here; struct fields are read at the offsets in consts.blood.
+
+pub struct GlueError { what: str }
+
+pub extern service Sdl {
+    fn set_app_metadata(name: std.ffi.CStr, version: std.ffi.CStr, id: std.ffi.CStr) -> u8 = "SDL_SetAppMetadata"
+    fn init(flags: u32) -> u8 = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn gl_set_attribute(attr: i32, value: i32) -> u8 = "SDL_GL_SetAttribute"
+    fn create_window(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn destroy_window(win: u64) = "SDL_DestroyWindow"
+    fn gl_create_context(win: u64) -> u64 = "SDL_GL_CreateContext"
+    fn gl_set_swap_interval(interval: i32) -> u8 = "SDL_GL_SetSwapInterval"
+    fn gl_swap_window(win: u64) -> u8 = "SDL_GL_SwapWindow"
+    fn get_window_size(win: u64, mut w: i32, mut h: i32) -> u8 = "SDL_GetWindowSize"
+    fn get_window_size_in_pixels(win: u64, mut w: i32, mut h: i32) -> u8 = "SDL_GetWindowSizeInPixels"
+    fn set_window_fullscreen(win: u64, on: u8) -> u8 = "SDL_SetWindowFullscreen"
+    fn set_window_keyboard_grab(win: u64, on: u8) -> u8 = "SDL_SetWindowKeyboardGrab"
+    fn pump_events() = "SDL_PumpEvents"
+    fn poll_event(@ptr mut ev: [u8]) -> u8 = "SDL_PollEvent"
+    fn get_window_properties(win: u64) -> u32 = "SDL_GetWindowProperties"
+    fn get_pointer_property(props: u32, name: std.ffi.CStr, fallback: u64) -> u64 = "SDL_GetPointerProperty"
+}
+
+pub extern service Wl {
+    fn display_get_fd(display: u64) -> i32 = "wl_display_get_fd"
+}
+
+pub extern service Av {
+    fn find_decoder(id: i32) -> u64 = "avcodec_find_decoder"
+    fn alloc_context3(codec: u64) -> u64 = "avcodec_alloc_context3"
+    fn open2(ctx: u64, codec: u64, options: u64) -> i32 = "avcodec_open2"
+    fn send_packet(ctx: u64, pkt: u64) -> i32 = "avcodec_send_packet"
+    fn receive_frame(ctx: u64, frame: u64) -> i32 = "avcodec_receive_frame"
+    fn packet_alloc() -> u64 = "av_packet_alloc"
+    fn frame_alloc() -> u64 = "av_frame_alloc"
+    fn frame_free(mut frame: u64) = "av_frame_free"
+    fn frame_unref(frame: u64) = "av_frame_unref"
+    fn frame_move_ref(dst: u64, src: u64) = "av_frame_move_ref"
+    fn hwdevice_ctx_create(mut ctx: u64, kind: i32, device: u64, opts: u64, flags: i32) -> i32 = "av_hwdevice_ctx_create"
+    fn buffer_ref(buf: u64) -> u64 = "av_buffer_ref"
+    fn hwframe_map(dst: u64, src: u64, flags: i32) -> i32 = "av_hwframe_map"
+    fn hwframe_transfer_data(dst: u64, src: u64, flags: i32) -> i32 = "av_hwframe_transfer_data"
+    fn malloc(size: u64) -> u64 = "av_malloc"
+    fn free(p: u64) = "av_free"
+}
+
+pub extern service Mem {
+    fn copy(dst: u64, src: [u8]) -> u64 = "memcpy"
+    fn fill(dst: u64, byte: i32, n: u64) -> u64 = "memset"
+}
+
+pub extern service Egl {
+    fn get_current_display() -> u64 = "eglGetCurrentDisplay"
+    fn create_image(dpy: u64, ctx: u64, target: u32, buffer: u64, @ptr attribs: [i64]) -> u64 = "eglCreateImage"
+    fn destroy_image(dpy: u64, image: u64) -> u32 = "eglDestroyImage"
+    fn get_proc_address(name: std.ffi.CStr) -> u64 = "eglGetProcAddress"
+}
+
+/// glEGLImageTargetTexture2DOES is not exported by name: it is called through the address
+/// eglGetProcAddress returns.
+pub extern service EglCall {
+    @indirect fn image_target(fp: u64, target: u32, image: u64)
+}
+
+pub extern service Gl {
+    fn gen_textures(n: i32, @ptr mut out: [u32]) = "glGenTextures"
+    fn bind_texture(target: u32, texture: u32) = "glBindTexture"
+    fn tex_parameteri(target: u32, pname: u32, param: i32) = "glTexParameteri"
+    fn active_texture(texture: u32) = "glActiveTexture"
+    fn tex_image_2d(target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, pixels: u64) = "glTexImage2D"
+    fn pixel_storei(pname: u32, param: i32) = "glPixelStorei"
+    fn create_shader(kind: u32) -> u32 = "glCreateShader"
+    fn shader_source(shader: u32, count: i32, @ptr strings: [u64], lengths: u64) = "glShaderSource"
+    fn compile_shader(shader: u32) = "glCompileShader"
+    fn get_shaderiv(shader: u32, pname: u32, mut out: i32) = "glGetShaderiv"
+    fn create_program() -> u32 = "glCreateProgram"
+    fn attach_shader(program: u32, shader: u32) = "glAttachShader"
+    fn bind_attrib_location(program: u32, index: u32, name: std.ffi.CStr) = "glBindAttribLocation"
+    fn link_program(program: u32) = "glLinkProgram"
+    fn get_programiv(program: u32, pname: u32, mut out: i32) = "glGetProgramiv"
+    fn use_program(program: u32) = "glUseProgram"
+    fn get_uniform_location(program: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation"
+    fn uniform1i(location: i32, v: i32) = "glUniform1i"
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn vertex_attrib_pointer(index: u32, size: i32, kind: u32, normalized: u8, stride: i32, @ptr data: [f32]) = "glVertexAttribPointer"
+    fn enable_vertex_attrib_array(index: u32) = "glEnableVertexAttribArray"
+    fn draw_arrays(mode: u32, first: i32, count: i32) = "glDrawArrays"
+}
+
+const GL_TEXTURE_2D: u32 = 0x0DE1u32
+const GL_TEXTURE0: u32 = 0x84C0u32
+const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270u32
+const DRM_FORMAT_R8: u32 = 0x20203852u32
+const DRM_FORMAT_GR88: u32 = 0x38385247u32
+
+const IN_KEY: u8 = 1u8
+const IN_MOVE: u8 = 2u8
+const IN_BUTTON: u8 = 3u8
+const IN_WHEEL: u8 = 4u8
+const IN_RELEASE_ALL: u8 = 5u8
+
+// One full-window quad: position and texture coordinate per corner.
+const QUAD: [f32; 16] = [-1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+
+// ---- raw memory ----
+
+priv fn rd_i32(addr: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(addr).read() }
+priv fn rd_u32(addr: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(addr).read() }
+priv fn rd_u64(addr: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(addr).read() }
+priv fn wr_i32(addr: u64, v: i32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<i32>(addr).write(v) }
+priv fn wr_u64(addr: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(addr).write(v) }
+
+// ---- decode ----
+
+pub struct Decoder {
+    ctx: u64
+    pkt: u64
+    frame: u64
+    inbuf: u64 = 0
+    in_cap: u64 = 0
+    zero_copy: bool
+}
+
+/// A decoded picture: an AVFrame the caller must hand to `Window.present` or free with `drop_picture`.
+@derive(Copy)
+pub struct Picture {
+    frame: u64
+    width: i32
+    height: i32
+    format: i32
+}
+
+@derive(Copy)
+pub enum Decoded {
+    Shown(Picture)
+    More
+    Failed
+}
+
+pub fn drop_picture(p: Picture) needs { Av } {
+    let f = p.frame
+    if f != 0 { Av.frame_free(mut f) }
+}
+
+pub fn Decoder.open(use_vaapi: bool, zero_copy: bool) -> Decoder needs { Av, std.Unsafe, std.sys.Stdio } fails { GlueError } {
+    let codec = Av.find_decoder(AV_CODEC_ID_HEVC.to_i32())
+    if codec == 0 { fail GlueError { what: "no HEVC decoder" } }
+    let ctx = Av.alloc_context3(codec)
+    wr_i32(ctx + CTX_FLAGS.to_u64(), rd_i32(ctx + CTX_FLAGS.to_u64()) | AV_CODEC_FLAG_LOW_DELAY.to_i32())
+    wr_i32(ctx + CTX_THREAD_COUNT.to_u64(), 1)
+    let hw = false
+    if use_vaapi {
+        let device: u64 = 0
+        if Av.hwdevice_ctx_create(mut device, AV_HWDEVICE_TYPE_VAAPI.to_i32(), 0, 0, 0) == 0 {
+            // With a device set, FFmpeg picks the VAAPI format by itself.
+            wr_u64(ctx + CTX_HW_DEVICE_CTX.to_u64(), Av.buffer_ref(device))
+            // Two pictures stay mapped for the window (the one shown and the one waiting).
+            wr_i32(ctx + CTX_EXTRA_HW_FRAMES.to_u64(), 4)
+            hw = true
+        } else {
+            std.sys.Stdio.eprintln("sk: VAAPI unavailable, decoding on the CPU")
+        }
+    }
+    if Av.open2(ctx, codec, 0) < 0 { fail GlueError { what: "decoder failed to open" } }
+    Decoder { ctx, pkt: Av.packet_alloc(), frame: Av.frame_alloc(), zero_copy: hw && zero_copy }
+}
+
+/// Decodes one access unit. `Failed` means: ask the sender for a keyframe.
+pub fn Decoder.decode(mut d: Decoder, data: [u8]) -> Decoded needs { Av, Mem, std.Unsafe, std.sys.Stdio } {
+    let pad = AV_INPUT_BUFFER_PADDING_SIZE.to_u64()
+    if data.len() + pad > d.in_cap {
+        if d.inbuf != 0 { Av.free(d.inbuf) }
+        d.in_cap = (data.len() + pad) * 2
+        d.inbuf = Av.malloc(d.in_cap)
+    }
+    let _ = Mem.copy(d.inbuf, data)
+    let _ = Mem.fill(d.inbuf + data.len(), 0, pad)
+    wr_u64(d.pkt + PKT_DATA.to_u64(), d.inbuf)
+    wr_i32(d.pkt + PKT_SIZE.to_u64(), data.len().to_i32())
+    if Av.send_packet(d.ctx, d.pkt) < 0 { return .Failed }
+    let r = Av.receive_frame(d.ctx, d.frame)
+    if r == AVERROR_EAGAIN.to_i32() { return .More }
+    if r < 0 { return .Failed }
+    let w = rd_i32(d.frame + FRAME_WIDTH.to_u64())
+    let h = rd_i32(d.frame + FRAME_HEIGHT.to_u64())
+    let format = rd_i32(d.frame + FRAME_FORMAT.to_u64())
+    let out = Av.frame_alloc()
+    let out_format = format
+    if format == AV_PIX_FMT_VAAPI.to_i32() {
+        // Hand the surface over as dmabufs. If the driver refuses, copy it to memory instead.
+        wr_i32(out + FRAME_FORMAT.to_u64(), AV_PIX_FMT_DRM_PRIME.to_i32())
+        if d.zero_copy && Av.hwframe_map(out, d.frame, AV_HWFRAME_MAP_READ.to_i32()) == 0 {
+            out_format = AV_PIX_FMT_DRM_PRIME.to_i32()
+        } else {
+            if d.zero_copy {
+                std.sys.Stdio.eprintln("sk: this driver cannot share surfaces, copying frames through memory")
+                d.zero_copy = false
+            }
+            Av.frame_unref(out)
+            wr_i32(out + FRAME_FORMAT.to_u64(), AV_PIX_FMT_NV12.to_i32())
+            if Av.hwframe_transfer_data(out, d.frame, 0) < 0 {
+                Av.frame_free(mut out)
+                Av.frame_unref(d.frame)
+                return .Failed
+            }
+            out_format = AV_PIX_FMT_NV12.to_i32()
+        }
+    } else {
+        Av.frame_move_ref(out, d.frame)
+    }
+    Av.frame_unref(d.frame)
+    .Shown(Picture { frame: out, width: w, height: h, format: out_format })
+}
+
+// ---- window, input and drawing ----
+
+pub struct Window {
+    win: u64
+    tex: Vec<u32>
+    mode_uniform: i32
+    image_target: u64
+    /// The frame on screen: its surface stays alive until the next picture replaces it.
+    shown: u64 = 0
+    /// Input events waiting to be sent, 12 bytes each.
+    queue: Vec<u8>
+    pic_w: i32 = 0
+    pic_h: i32 = 0
+    dst_x: f32 = 0.0
+    dst_y: f32 = 0.0
+    dst_w: f32 = 1.0
+    dst_h: f32 = 1.0
+    fullscreen: bool = false
+    grab: bool = false
+    swallow: i32 = -1
+    wheel_x: f32 = 0.0
+    wheel_y: f32 = 0.0
+    /// OpenGL keeps the address of these vertices, so they live as long as the window.
+    quad: Vec<f32>
+    ev: Vec<u8>
+    attribs: Vec<i64>
+    /// The Wayland connection's file descriptor, for waiting on window events and the network at once.
+    wl_fd: i32 = -1
+}
+
+priv fn shader(kind: u32, source: std.ffi.CStr) -> u32 needs { Gl } fails { GlueError } {
+    let s = Gl.create_shader(kind)
+    let ptrs: Vec<u64> = Vec.filled<u64>(1, source.as_ptr())
+    Gl.shader_source(s, 1, ptrs, 0)
+    Gl.compile_shader(s)
+    let ok: i32 = 0
+    Gl.get_shaderiv(s, 0x8B81u32, mut ok)
+    if ok == 0 { fail GlueError { what: "shader failed to compile" } }
+    s
+}
+
+pub fn Window.open(width: i32, height: i32, title: str, fullscreen: bool, hidpi: bool) -> Window needs { Sdl, Gl, Egl, Wl } fails { GlueError } {
+    let _ = Sdl.set_app_metadata(c"sakusaku-view", c"0.2", c"dev.sakusaku.view")
+    if Sdl.init(SDL_INIT_VIDEO.to_u32()) == 0u8 { fail GlueError { what: "SDL_Init failed" } }
+    let _ = Sdl.gl_set_attribute(SDL_GL_CONTEXT_PROFILE_MASK.to_i32(), SDL_GL_CONTEXT_PROFILE_ES.to_i32())
+    let _ = Sdl.gl_set_attribute(SDL_GL_CONTEXT_MAJOR_VERSION.to_i32(), 3)
+    let _ = Sdl.gl_set_attribute(SDL_GL_CONTEXT_MINOR_VERSION.to_i32(), 0)
+    let flags = SDL_WINDOW_OPENGL.to_u64() | (if hidpi { SDL_WINDOW_HIGH_PIXEL_DENSITY.to_u64() } else { 0 })
+    // Not resizable: the compositor floats fixed-size windows instead of tiling them.
+    let win: u64 = provide { std.mem.Arena } {
+        let t = std.ffi.CStr.from_str(title) ?? c"sakusaku"
+        Sdl.create_window(t, width, height, flags)
+    }
+    if win == 0 { fail GlueError { what: "could not open a window" } }
+    if Sdl.gl_create_context(win) == 0 { fail GlueError { what: "could not create an OpenGL ES context" } }
+    let _ = Sdl.gl_set_swap_interval(0)
+    let image_target = Egl.get_proc_address(c"glEGLImageTargetTexture2DOES")
+    if image_target == 0 { fail GlueError { what: "the OpenGL driver lacks EGL image textures" } }
+    let program = Gl.create_program()
+    Gl.attach_shader(program, shader(0x8B31u32, c"#version 300 es\nin vec2 pos; in vec2 uv; out vec2 v;\nvoid main() { v = uv; gl_Position = vec4(pos, 0.0, 1.0); }\n")?)
+    // BT.709, limited range. mode 0: chroma interleaved in one texture (NV12). mode 1: three planes (I420).
+    Gl.attach_shader(program, shader(0x8B30u32, c"#version 300 es\nprecision mediump float;\nuniform sampler2D ty; uniform sampler2D tuv; uniform sampler2D tv; uniform int mode;\nin vec2 v; out vec4 o;\nvoid main() {\n  float y = (texture(ty, v).r - 0.0627451) * 1.1643836;\n  vec2 c = mode == 0 ? texture(tuv, v).rg : vec2(texture(tuv, v).r, texture(tv, v).r);\n  c = (c - 0.5019608) * 1.1383929;\n  o = vec4(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x, 1.0);\n}\n")?)
+    Gl.bind_attrib_location(program, 0u32, c"pos")
+    Gl.bind_attrib_location(program, 1u32, c"uv")
+    Gl.link_program(program)
+    let ok: i32 = 0
+    Gl.get_programiv(program, 0x8B82u32, mut ok)
+    if ok == 0 { fail GlueError { what: "shader program failed to link" } }
+    Gl.use_program(program)
+    Gl.uniform1i(Gl.get_uniform_location(program, c"ty"), 0)
+    Gl.uniform1i(Gl.get_uniform_location(program, c"tuv"), 1)
+    Gl.uniform1i(Gl.get_uniform_location(program, c"tv"), 2)
+    let tex: Vec<u32> = Vec.filled<u32>(3, 0u32)
+    Gl.gen_textures(3, mut tex)
+    for i in 0..3 {
+        Gl.active_texture(GL_TEXTURE0 + i.to_u32())
+        Gl.bind_texture(GL_TEXTURE_2D, tex[i])
+        Gl.tex_parameteri(GL_TEXTURE_2D, 0x2801u32, 0x2601)
+        Gl.tex_parameteri(GL_TEXTURE_2D, 0x2800u32, 0x2601)
+        Gl.tex_parameteri(GL_TEXTURE_2D, 0x2802u32, 0x812F)
+        Gl.tex_parameteri(GL_TEXTURE_2D, 0x2803u32, 0x812F)
+    }
+    let quad: Vec<f32> = Vec.with_capacity<f32>(16)
+    for x in QUAD { quad.push(x) }
+    Gl.vertex_attrib_pointer(0u32, 2, 0x1406u32, 0u8, 16, quad)
+    Gl.vertex_attrib_pointer(1u32, 2, 0x1406u32, 0u8, 16, quad.view_of()[2..16])
+    Gl.enable_vertex_attrib_array(0u32)
+    Gl.enable_vertex_attrib_array(1u32)
+    Gl.clear_color(0.0, 0.0, 0.0, 1.0)
+    Gl.clear(0x4000u32)
+    let _ = Sdl.gl_swap_window(win)
+    let display = Sdl.get_pointer_property(Sdl.get_window_properties(win), c"SDL.window.wayland.display", 0)
+    let w = Window {
+        win, tex, mode_uniform: Gl.get_uniform_location(program, c"mode"), image_target,
+        queue: Vec.with_capacity<u8>(768), quad, ev: Vec.filled<u8>(128, 0u8), attribs: Vec.filled<i64>(17, 0),
+        wl_fd: if display != 0 { Wl.display_get_fd(display) } else { -1 }
+    }
+    if fullscreen {
+        let _ = Sdl.set_window_fullscreen(win, 1u8)
+        w.fullscreen = true
+    }
+    w.layout()
+    w
+}
+
+/// Where the picture sits inside the window (window coordinates), keeping its shape.
+pub fn Window.layout(mut w: Window) needs { Sdl } {
+    let ww: i32 = 0
+    let wh: i32 = 0
+    let _ = Sdl.get_window_size(w.win, mut ww, mut wh)
+    let fw = std.num.max(ww, 1).to_f32()
+    let fh = std.num.max(wh, 1).to_f32()
+    if w.pic_w <= 0 || w.pic_h <= 0 {
+        w.dst_x = 0.0
+        w.dst_y = 0.0
+        w.dst_w = fw
+        w.dst_h = fh
+        return
+    }
+    let pw = w.pic_w.to_f32()
+    let ph = w.pic_h.to_f32()
+    let s = std.num.min(fw / pw, fh / ph)
+    w.dst_w = pw * s
+    w.dst_h = ph * s
+    w.dst_x = (fw - w.dst_w) / 2.0
+    w.dst_y = (fh - w.dst_h) / 2.0
+}
+
+priv fn push(mut w: Window, kind: u8, a: u8, code: u64, x: i32, y: i32) {
+    // Keep only the newest pointer position.
+    let n = w.queue.len()
+    if kind == IN_MOVE && n >= EVENT && w.queue[n - EVENT] == IN_MOVE { w.queue.truncate(n - EVENT) }
+    if w.queue.len() >= 256 * EVENT { return }
+    w.queue.push(kind)
+    w.queue.push(a)
+    w.queue.push_u16_le(code.to_u16())
+    w.queue.push_u32_le(x.to_u32())
+    w.queue.push_u32_le(y.to_u32())
+}
+
+priv fn norm(v: f32, origin: f32, extent: f32) -> i32 {
+    (std.num.clamp((v - origin) / extent, 0.0, 1.0) * 65535.0).to_i32()
+}
+
+priv fn ev_f32(w: Window, at: i64) -> f32 { std.f32.from_bits(get_u32(w.ev, at.to_u64())) }
+
+/// Handles the SDL event in `w.ev`. Returns true when the user asked to quit.
+priv fn handle(mut w: Window) -> bool needs { Sdl } {
+    let kind = get_u32(w.ev, 0).to_i64()
+    if kind == SDL_EVENT_QUIT || kind == SDL_EVENT_WINDOW_CLOSE_REQUESTED {
+        push(mut w, IN_RELEASE_ALL, 0u8, 0, 0, 0)
+        return true
+    }
+    if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
+        push(mut w, IN_RELEASE_ALL, 0u8, 0, 0, 0)
+    } else if kind == SDL_EVENT_WINDOW_RESIZED || kind == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED {
+        w.layout()
+    } else if kind == SDL_EVENT_KEY_DOWN {
+        // The host repeats held keys by itself.
+        if w.ev[KEY_REPEAT.to_u64()] != 0u8 { return false }
+        let scancode = get_u32(w.ev, KEY_SCANCODE.to_u64()).to_i64()
+        let mods = get_u16(w.ev, KEY_MOD.to_u64()).to_i64()
+        if (mods & SDL_KMOD_CTRL) != 0 && (mods & SDL_KMOD_ALT) != 0 && (mods & SDL_KMOD_SHIFT) != 0 {
+            if scancode == SDL_SCANCODE_Q {
+                push(mut w, IN_RELEASE_ALL, 0u8, 0, 0, 0)
+                return true
+            }
+            if scancode == SDL_SCANCODE_X {
+                w.fullscreen = !w.fullscreen
+                let _ = Sdl.set_window_fullscreen(w.win, if w.fullscreen { 1u8 } else { 0u8 })
+                w.swallow = scancode.to_i32()
+                return false
+            }
+            if scancode == SDL_SCANCODE_G {
+                w.grab = !w.grab
+                let _ = Sdl.set_window_keyboard_grab(w.win, if w.grab { 1u8 } else { 0u8 })
+                w.swallow = scancode.to_i32()
+                return false
+            }
+        }
+        push(mut w, IN_KEY, 1u8, scancode.to_u64(), 0, 0)
+    } else if kind == SDL_EVENT_KEY_UP {
+        let scancode = get_u32(w.ev, KEY_SCANCODE.to_u64()).to_i64()
+        if scancode.to_i32() == w.swallow {
+            w.swallow = -1
+            return false
+        }
+        push(mut w, IN_KEY, 0u8, scancode.to_u64(), 0, 0)
+    } else if kind == SDL_EVENT_MOUSE_MOTION {
+        push(mut w, IN_MOVE, 0u8, 0, norm(ev_f32(w, MOTION_X), w.dst_x, w.dst_w), norm(ev_f32(w, MOTION_Y), w.dst_y, w.dst_h))
+    } else if kind == SDL_EVENT_MOUSE_BUTTON_DOWN || kind == SDL_EVENT_MOUSE_BUTTON_UP {
+        let button = w.ev[BUTTON_BUTTON.to_u64()]
+        if button >= 1u8 && button <= 3u8 {
+            let down: u64 = if kind == SDL_EVENT_MOUSE_BUTTON_DOWN { 1 } else { 0 }
+            push(mut w, IN_BUTTON, button, down, norm(ev_f32(w, BUTTON_X), w.dst_x, w.dst_w), norm(ev_f32(w, BUTTON_Y), w.dst_y, w.dst_h))
+        }
+    } else if kind == SDL_EVENT_MOUSE_WHEEL {
+        w.wheel_x = w.wheel_x - ev_f32(w, WHEEL_X) * 40.0
+        w.wheel_y = w.wheel_y + ev_f32(w, WHEEL_Y) * 40.0
+        let dx = w.wheel_x.to_i32()
+        let dy = w.wheel_y.to_i32()
+        w.wheel_x = w.wheel_x - dx.to_f32()
+        w.wheel_y = w.wheel_y - dy.to_f32()
+        if dx != 0 || dy != 0 { push(mut w, IN_WHEEL, 0u8, 0, dx, dy) }
+    }
+    false
+}
+
+/// Takes in every window event that has arrived. Returns true when the user asked to quit.
+pub fn Window.pump(mut w: Window) -> bool needs { Sdl } {
+    let quit = false
+    Sdl.pump_events()
+    while Sdl.poll_event(mut w.ev) != 0u8 {
+        if handle(mut w) { quit = true }
+    }
+    quit
+}
+
+/// Shows a picture and takes ownership of it. Returns the time it took in microseconds.
+pub fn Window.present(mut w: Window, pic: Picture) -> u64 needs { Sdl, Gl, Egl, EglCall, Av, Core, std.Unsafe } {
+    let t0 = Core.mono_us()
+    if w.pic_w != pic.width || w.pic_h != pic.height {
+        w.pic_w = pic.width
+        w.pic_h = pic.height
+        w.layout()
+    }
+    let dpy = Egl.get_current_display()
+    let image0: u64 = 0
+    let image1: u64 = 0
+    let f = pic.frame
+    if pic.format == AV_PIX_FMT_DRM_PRIME.to_i32() {
+        let desc = rd_u64(f + FRAME_DATA.to_u64())
+        let layers = std.num.clamp(rd_i32(desc + DRM_NB_LAYERS.to_u64()), 0, 4).to_u64()
+        let plane: u64 = 0
+        for li in 0..layers {
+            let layer = desc + DRM_LAYERS.to_u64() + li * DRM_LAYER_SIZE.to_u64()
+            let planes = std.num.clamp(rd_i32(layer + DRM_LAYER_NB_PLANES.to_u64()), 0, 4).to_u64()
+            for pi in 0..planes {
+                if plane >= 2 { continue }
+                let pl = layer + DRM_LAYER_PLANES.to_u64() + pi * DRM_PLANE_SIZE.to_u64()
+                let object = desc + DRM_OBJECTS.to_u64() + std.num.clamp(rd_i32(pl + DRM_PLANE_OBJECT.to_u64()), 0, 3).to_u64() * DRM_OBJECT_SIZE.to_u64()
+                let modifier = rd_u64(object + DRM_OBJECT_MODIFIER.to_u64())
+                // Separate layers already say R8 / GR88; a combined NV12 layer is split the same way.
+                let fourcc = if planes == 1 { rd_u32(layer + DRM_LAYER_FORMAT.to_u64()) } else if pi == 0 { DRM_FORMAT_R8 } else { DRM_FORMAT_GR88 }
+                let pw = if plane == 0 { pic.width } else { (pic.width + 1) / 2 }
+                let ph = if plane == 0 { pic.height } else { (pic.height + 1) / 2 }
+                w.attribs[0] = 0x3057
+                w.attribs[1] = pw.to_i64()
+                w.attribs[2] = 0x3056
+                w.attribs[3] = ph.to_i64()
+                w.attribs[4] = 0x3271
+                w.attribs[5] = fourcc.to_i64()
+                w.attribs[6] = 0x3272
+                w.attribs[7] = rd_i32(object + DRM_OBJECT_FD.to_u64()).to_i64()
+                w.attribs[8] = 0x3273
+                w.attribs[9] = rd_u64(pl + DRM_PLANE_OFFSET.to_u64()).to_i64()
+                w.attribs[10] = 0x3274
+                w.attribs[11] = rd_u64(pl + DRM_PLANE_PITCH.to_u64()).to_i64()
+                w.attribs[12] = 0x3443
+                w.attribs[13] = (modifier & 0xffffffff).to_i64()
+                w.attribs[14] = 0x3444
+                w.attribs[15] = (modifier >> 32).to_i64()
+                w.attribs[16] = 0x3038
+                let image = Egl.create_image(dpy, 0, EGL_LINUX_DMA_BUF_EXT, 0, w.attribs)
+                if image == 0 { continue }
+                Gl.active_texture(GL_TEXTURE0 + plane.to_u32())
+                Gl.bind_texture(GL_TEXTURE_2D, w.tex[plane])
+                EglCall.image_target(w.image_target, GL_TEXTURE_2D, image)
+                if plane == 0 { image0 = image } else { image1 = image }
+                plane = plane + 1
+            }
+        }
+        Gl.uniform1i(w.mode_uniform, 0)
+    } else {
+        // A frame in main memory (CPU decode, or a driver that cannot share surfaces).
+        let nv12 = pic.format == AV_PIX_FMT_NV12.to_i32()
+        let count: u64 = if nv12 { 2 } else { 3 }
+        Gl.pixel_storei(0x0CF5u32, 1)
+        for i in 0..count {
+            let stride = rd_i32(f + FRAME_LINESIZE.to_u64() + 4 * i)
+            let pw = if i == 0 { pic.width } else { (pic.width + 1) / 2 }
+            let ph = if i == 0 { pic.height } else { (pic.height + 1) / 2 }
+            let two = nv12 && i == 1
+            Gl.pixel_storei(0x0CF2u32, if two { stride / 2 } else { stride })
+            Gl.active_texture(GL_TEXTURE0 + i.to_u32())
+            Gl.bind_texture(GL_TEXTURE_2D, w.tex[i])
+            Gl.tex_image_2d(GL_TEXTURE_2D, 0, if two { 0x822B } else { 0x8229 }, pw, ph, 0, if two { 0x8227u32 } else { 0x1903u32 }, 0x1401u32, rd_u64(f + FRAME_DATA.to_u64() + 8 * i))
+        }
+        Gl.pixel_storei(0x0CF2u32, 0)
+        Gl.uniform1i(w.mode_uniform, if nv12 { 0 } else { 1 })
+    }
+    let ww: i32 = 1
+    let wh: i32 = 1
+    let pw: i32 = 1
+    let ph: i32 = 1
+    let _ = Sdl.get_window_size(w.win, mut ww, mut wh)
+    let _ = Sdl.get_window_size_in_pixels(w.win, mut pw, mut ph)
+    let sx = pw.to_f32() / std.num.max(ww, 1).to_f32()
+    let sy = ph.to_f32() / std.num.max(wh, 1).to_f32()
+    Gl.viewport(0, 0, pw, ph)
+    Gl.clear(0x4000u32)
+    // OpenGL counts rows from the bottom.
+    Gl.viewport((w.dst_x * sx).to_i32(), ph - ((w.dst_y + w.dst_h) * sy).to_i32(), (w.dst_w * sx).to_i32(), (w.dst_h * sy).to_i32())
+    Gl.draw_arrays(0x0005u32, 0, 4)
+    let _ = Sdl.gl_swap_window(w.win)
+    if image0 != 0 { let _ = Egl.destroy_image(dpy, image0) }
+    if image1 != 0 { let _ = Egl.destroy_image(dpy, image1) }
+    let old = w.shown
+    if old != 0 { Av.frame_free(mut old) }
+    w.shown = f
+    Core.mono_us() - t0
+}
+
+pub fn Window.close(mut w: Window) needs { Sdl, Av } {
+    let old = w.shown
+    if old != 0 { Av.frame_free(mut old) }
+    w.shown = 0
+    Sdl.destroy_window(w.win)
+    Sdl.quit()
+}

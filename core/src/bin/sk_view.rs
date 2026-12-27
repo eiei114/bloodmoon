@@ -1,5 +1,7 @@
-//! sk-view: the stream window. A network thread receives, reassembles and decodes; the main thread
-//! waits for window events, shows pictures and sends keyboard and mouse input.
+//! sk-view: the stream window. One thread: it sleeps until the socket or the window has something,
+//! then handles both. Round 3 of the viewer rewrite, ported back from view-blood/view.blood: the
+//! Blood version had no network thread, and showing a decoded picture without a hand-over between
+//! threads measured 0.15 ms faster (0.29 ms against 0.45 ms from decoded to shown).
 #[cfg(not(target_os = "linux"))]
 fn main() { eprintln!("sk-view runs on Linux"); }
 
@@ -8,79 +10,71 @@ fn main() { linux::run() }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use sakusaku::glue_linux::{Decoder, Window};
+    use sakusaku::glue_linux::{Decoder, Picture, Window};
     use sakusaku::*;
     use std::collections::VecDeque;
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
 
-    #[derive(Default)]
-    struct Stats { frames: AtomicU64, lost: AtomicU64, age_us: AtomicU64, decode_us: AtomicU64 }
+    /// Reassembly of the frame being received.
+    struct Rx {
+        frame: Vec<u8>,
+        seen: Vec<bool>,
+        cur_id: u32,
+        cur_cnt: usize,
+        cur_got: usize,
+        cur_len: usize,
+        cur_key: bool,
+        cur_capture: u64,
+        last_done: u32,
+        need_key: bool,
+        /// Set when a frame arrived that cannot be decoded until the sender sends a keyframe.
+        ask_key: bool,
+        sender_session: u32,
+        sender_counter: u64,
+        lost: u64,
+    }
 
-    /// Network thread: datagrams in, decoded pictures out (parked in the shim for the main thread).
-    fn receive(sock: UdpSocket, key: [u8; 32], sealer: Arc<Mutex<Sealer>>, stats: Arc<Stats>, stop: Arc<AtomicBool>, mut decoder: Decoder) {
-        let mut dgram = [0u8; MAX_DGRAM + 64];
-        let mut plain = [0u8; MAX_DGRAM + 64];
-        let mut out = [0u8; 64];
-        let mut frame: Vec<u8> = vec![0u8; 1 << 20];
-        let (mut cur_id, mut cur_cnt, mut cur_got, mut cur_len, mut cur_key, mut cur_capture) = (0u32, 0usize, 0usize, 0usize, false, 0u64);
-        let mut seen = vec![false; 4096];
-        let (mut last_done, mut need_key, mut last_idr) = (0u32, true, 0u64);
-        let (mut sender_session, mut sender_counter) = (0u32, 0u64);
-        while !stop.load(Ordering::Relaxed) {
-            let Ok(n) = sock.recv(&mut dgram) else { wait_readable(sock.as_raw_fd(), 50); continue };
-            let Some(o) = open(&key, DIR_TO_VIEWER, &dgram[..n], &mut plain) else { continue };
-            if o.kind != T_VIDEO || o.len < VIDEO_HDR { continue; }
-            if o.session != sender_session { sender_session = o.session; sender_counter = 0; last_done = 0; need_key = true; cur_cnt = 0; }
-            if o.counter + 4096 < sender_counter { continue; }
-            sender_counter = sender_counter.max(o.counter);
+    impl Rx {
+        fn new() -> Rx {
+            Rx { frame: vec![0u8; 1 << 20], seen: vec![false; 4096], cur_id: 0, cur_cnt: 0, cur_got: 0, cur_len: 0, cur_key: false,
+                 cur_capture: 0, last_done: 0, need_key: true, ask_key: false, sender_session: 0, sender_counter: 0, lost: 0 }
+        }
 
+        /// Files one video datagram. Returns the length of a frame that is complete and can be decoded.
+        fn take(&mut self, o: &Opened, plain: &[u8]) -> Option<usize> {
+            if o.kind != T_VIDEO || o.len < VIDEO_HDR { return None; }
+            if o.session != self.sender_session { self.sender_session = o.session; self.sender_counter = 0; self.last_done = 0; self.need_key = true; self.cur_cnt = 0; }
+            // Reordering inside a frame is fine; only reject exact replays of old traffic.
+            if o.counter + 4096 < self.sender_counter { return None; }
+            self.sender_counter = self.sender_counter.max(o.counter);
             let id = u32::from_le_bytes(plain[0..4].try_into().unwrap());
             let idx = u16::from_le_bytes(plain[4..6].try_into().unwrap()) as usize;
             let cnt = u16::from_le_bytes(plain[6..8].try_into().unwrap()) as usize;
             let is_key = plain[8] & 1 != 0;
             let payload = &plain[VIDEO_HDR..o.len];
-            if cnt == 0 || idx >= cnt || cnt > seen.len() || payload.len() > CHUNK { continue; }
-            if id != cur_id || cur_cnt == 0 {
-                if id <= last_done && last_done != 0 { continue; }
-                if cur_cnt != 0 && cur_got < cur_cnt { stats.lost.fetch_add(1, Ordering::Relaxed); need_key = true; }
-                cur_id = id; cur_cnt = cnt; cur_got = 0; cur_len = 0; cur_key = is_key;
-                cur_capture = u64::from_le_bytes(plain[12..20].try_into().unwrap());
-                seen[..cnt].fill(false);
-                if frame.len() < cnt * CHUNK { frame.resize(cnt * CHUNK, 0); }
+            if cnt == 0 || idx >= cnt || cnt > self.seen.len() || payload.len() > CHUNK { return None; }
+            if id != self.cur_id || self.cur_cnt == 0 {
+                if id <= self.last_done && self.last_done != 0 { return None; } // late packet of a finished frame
+                if self.cur_cnt != 0 && self.cur_got < self.cur_cnt { self.lost += 1; self.need_key = true; }
+                self.cur_id = id; self.cur_cnt = cnt; self.cur_got = 0; self.cur_len = 0; self.cur_key = is_key;
+                self.cur_capture = u64::from_le_bytes(plain[12..20].try_into().unwrap());
+                self.seen[..cnt].fill(false);
+                if self.frame.len() < cnt * CHUNK { self.frame.resize(cnt * CHUNK, 0); }
             }
-            if seen[idx] { continue; }
-            seen[idx] = true;
-            frame[idx * CHUNK..idx * CHUNK + payload.len()].copy_from_slice(payload);
-            if idx == cnt - 1 { cur_len = idx * CHUNK + payload.len(); }
-            cur_got += 1;
-            if cur_got < cur_cnt { continue; }
+            if self.seen[idx] { return None; }
+            self.seen[idx] = true;
+            self.frame[idx * CHUNK..idx * CHUNK + payload.len()].copy_from_slice(payload);
+            if idx == cnt - 1 { self.cur_len = idx * CHUNK + payload.len(); }
+            self.cur_got += 1;
+            if self.cur_got < self.cur_cnt { return None; }
 
-            let gap = last_done != 0 && id != last_done.wrapping_add(1);
-            last_done = id; cur_cnt = 0;
-            if gap && !cur_key { stats.lost.fetch_add(1, Ordering::Relaxed); need_key = true; }
-            if need_key && !cur_key {
-                let now = mono_us();
-                if now - last_idr > 100_000 {
-                    let n = sealer.lock().unwrap().seal(T_IDR, &[], &mut out);
-                    let _ = sock.send(&out[..n]);
-                    last_idr = now;
-                }
-                continue;
-            }
-            need_key = false;
-            let t0 = mono_us();
-            match decoder.decode(&frame[..cur_len]) {
-                Err(()) => { need_key = true; continue; }
-                Ok(false) => {}
-                Ok(true) => {
-                    stats.frames.fetch_add(1, Ordering::Relaxed);
-                    stats.decode_us.fetch_add(mono_us() - t0, Ordering::Relaxed);
-                    stats.age_us.fetch_add(now_us().saturating_sub(cur_capture), Ordering::Relaxed);
-                }
-            }
+            let gap = self.last_done != 0 && id != self.last_done.wrapping_add(1);
+            self.last_done = id; self.cur_cnt = 0;
+            if gap && !self.cur_key { self.lost += 1; self.need_key = true; }
+            if self.need_key && !self.cur_key { self.ask_key = true; return None; }
+            self.need_key = false;
+            Some(self.cur_len)
         }
     }
 
@@ -103,61 +97,85 @@ mod linux {
         let (ww, wh) = parse_size(&arg("--window", "1024x666"));
         let (sw, sh) = parse_size(&arg("--size", "1280x832"));
         let params = Params { width: sw as u16, height: sh as u16, fps: arg("--fps", "60").parse().expect("fps"), kbps: arg("--kbps", "10000").parse().expect("kbps") };
-        let use_vaapi = arg("--decoder", "vaapi") == "vaapi";
         let show_stats = flag("--stats");
         let sock = UdpSocket::bind("0.0.0.0:0").expect("bind");
         sock.connect(&host).unwrap_or_else(|e| { eprintln!("{host}: {e}"); finish(2) });
         sock.set_nonblocking(true).unwrap();
         mark_interactive(sock.as_raw_fd());
         let mut win = Window::open(ww, wh, &arg("--title", "sakusaku"), flag("--fullscreen")).unwrap_or_else(|e| { eprintln!("{e}"); finish(1) });
-        let decoder = Decoder::open(use_vaapi).unwrap_or_else(|e| { eprintln!("{e}"); finish(1) });
+        let mut decoder = Decoder::open(arg("--decoder", "vaapi") == "vaapi").unwrap_or_else(|e| { eprintln!("{e}"); finish(1) });
 
-        let sealer = Arc::new(Mutex::new(Sealer::new(key, DIR_TO_SENDER)));
-        let stats = Arc::new(Stats::default());
-        let stop = Arc::new(AtomicBool::new(false));
-        let net = {
-            let (sock, sealer, stats, stop) = (sock.try_clone().unwrap(), sealer.clone(), stats.clone(), stop.clone());
-            std::thread::spawn(move || receive(sock, key, sealer, stats, stop, decoder))
-        };
-
+        let mut sealer = Sealer::new(key, DIR_TO_SENDER);
+        let mut rx = Rx::new();
+        let mut dgram = [0u8; MAX_DGRAM + 64];
+        let mut plain = [0u8; MAX_DGRAM + 64];
         let mut out = [0u8; 8 + INPUT_WINDOW * EVENT + HDR + TAG + 16];
-        let mut plain = [0u8; 8 + INPUT_WINDOW * EVENT];
+        let mut msg = [0u8; 8 + INPUT_WINDOW * EVENT];
+        // The last 16 input events, oldest first: every input datagram repeats them.
         let mut recent: VecDeque<[u8; EVENT]> = VecDeque::with_capacity(INPUT_WINDOW);
-        let (mut seq, mut repeats, mut last_input, mut last_hello) = (0u32, 0u32, 0u64, 0u64);
-        let (mut shown, mut present_us, mut st_at) = (0u64, 0u64, mono_us());
-        let send_input = |recent: &VecDeque<[u8; EVENT]>, seq: u32, plain: &mut [u8], out: &mut [u8]| {
+        let (mut seq, mut repeats, mut last_input, mut last_hello, mut last_idr) = (0u32, 0u32, 0u64, 0u64, 0u64);
+        let mut pending: Option<(Picture, u64)> = None;
+        let (mut st_frames, mut st_shown, mut st_age, mut st_shown_age, mut st_dec, mut st_pres, mut st_at) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, mono_us());
+        let send_input = |sealer: &mut Sealer, recent: &VecDeque<[u8; EVENT]>, seq: u32, msg: &mut [u8], out: &mut [u8]| {
             let count = recent.len();
-            plain[0..4].copy_from_slice(&(seq + 1 - count as u32).to_le_bytes());
-            plain[4] = count as u8; plain[5] = 0; plain[6] = 0; plain[7] = 0;
-            for (i, e) in recent.iter().enumerate() { plain[8 + i * EVENT..8 + (i + 1) * EVENT].copy_from_slice(e); }
-            let n = sealer.lock().unwrap().seal(T_INPUT, &plain[..8 + count * EVENT], out);
+            msg[0..4].copy_from_slice(&(seq + 1 - count as u32).to_le_bytes());
+            msg[4] = count as u8; msg[5] = 0; msg[6] = 0; msg[7] = 0;
+            for (i, e) in recent.iter().enumerate() { msg[8 + i * EVENT..8 + (i + 1) * EVENT].copy_from_slice(e); }
+            let n = sealer.seal(T_INPUT, &msg[..8 + count * EVENT], out);
             let _ = sock.send(&out[..n]);
         };
+
         loop {
-            // Wake for window events and new pictures; otherwise at most every 8 ms for the resend timer.
-            let bits = win.wait(if repeats > 0 { 8 } else { 100 });
             let now = mono_us();
-            if bits & 4 != 0 {
+
+            // The network: file every datagram that has arrived, decode the frames they complete.
+            while let Ok(n) = sock.recv(&mut dgram) {
+                let Some(o) = open(&key, DIR_TO_VIEWER, &dgram[..n], &mut plain) else { continue };
+                let Some(len) = rx.take(&o, &plain) else { continue };
+                let t0 = mono_us();
+                match decoder.decode(&rx.frame[..len]) {
+                    Err(()) => rx.need_key = true,
+                    Ok(None) => {}
+                    Ok(Some(pic)) => {
+                        // A picture that was still waiting is skipped: only the newest goes on screen.
+                        pending = Some((pic, rx.cur_capture));
+                        st_frames += 1; st_dec += mono_us() - t0; st_age += now_us().saturating_sub(rx.cur_capture);
+                    }
+                }
+            }
+            if rx.ask_key {
+                if now - last_idr > 100_000 {
+                    let n = sealer.seal(T_IDR, &[], &mut out);
+                    let _ = sock.send(&out[..n]);
+                    last_idr = now;
+                }
+                rx.ask_key = false;
+            }
+            if let Some((pic, captured)) = pending.take() {
+                st_pres += win.present(pic) as u64;
+                st_shown += 1; st_shown_age += now_us().saturating_sub(captured);
+            }
+
+            // The window: keyboard and mouse go out at once, and again twice in case a datagram is lost.
+            let quit = win.pump();
+            let fresh = win.take_input();
+            if !fresh.is_empty() {
                 // One datagram per 16 events, so none falls out of the repeat window unsent.
-                for batch in win.take_input().chunks(INPUT_WINDOW) {
+                for batch in fresh.chunks(INPUT_WINDOW) {
                     for e in batch {
                         if recent.len() == INPUT_WINDOW { recent.pop_front(); }
                         recent.push_back(*e);
                         seq += 1;
                     }
-                    send_input(&recent, seq, &mut plain, &mut out);
+                    send_input(&mut sealer, &recent, seq, &mut msg, &mut out);
                 }
                 repeats = 2; last_input = now;
             } else if repeats > 0 && now - last_input >= 8_000 {
-                send_input(&recent, seq, &mut plain, &mut out);
+                send_input(&mut sealer, &recent, seq, &mut msg, &mut out);
                 repeats -= 1; last_input = now;
             }
-            if bits & 2 != 0 {
-                if let Some(p) = win.present() { shown += 1; present_us += p as u64; }
-            }
-            if bits & 1 != 0 {
-                send_input(&recent, seq, &mut plain, &mut out); // carries the release-all event
-                let n = sealer.lock().unwrap().seal(T_BYE, &[], &mut out);
+            if quit {
+                let n = sealer.seal(T_BYE, &[], &mut out);
                 let _ = sock.send(&out[..n]);
                 break;
             }
@@ -169,22 +187,25 @@ mod linux {
                 hello[18..20].copy_from_slice(&params.height.to_le_bytes());
                 hello[20..22].copy_from_slice(&params.fps.to_le_bytes());
                 hello[22..26].copy_from_slice(&params.kbps.to_le_bytes());
-                let n = sealer.lock().unwrap().seal(T_HELLO, &hello, &mut out);
+                let n = sealer.seal(T_HELLO, &hello, &mut out);
                 let _ = sock.send(&out[..n]);
                 last_hello = now;
             }
             if show_stats && now - st_at > 2_000_000 {
-                let f = stats.frames.swap(0, Ordering::Relaxed);
-                let (age, dec, lost) = (stats.age_us.swap(0, Ordering::Relaxed), stats.decode_us.swap(0, Ordering::Relaxed), stats.lost.swap(0, Ordering::Relaxed));
-                if f > 0 && shown > 0 {
-                    eprintln!("view: {:.1} fps decoded, {:.1} fps shown, lost {}, display->decoded {:.2} ms (clock offset included), decode {:.2} ms, present {:.2} ms",
-                        f as f64 / 2.0, shown as f64 / 2.0, lost, age as f64 / 1000.0 / f as f64, dec as f64 / 1000.0 / f as f64, present_us as f64 / 1000.0 / shown as f64);
+                if st_frames > 0 && st_shown > 0 {
+                    eprintln!("view: {:.1} fps decoded, {:.1} fps shown, lost {}, display->decoded {:.2} ms, display->shown {:.2} ms (clock offset included), decode {:.2} ms, present {:.2} ms",
+                        st_frames as f64 / 2.0, st_shown as f64 / 2.0, rx.lost, st_age as f64 / 1000.0 / st_frames as f64, st_shown_age as f64 / 1000.0 / st_shown as f64,
+                        st_dec as f64 / 1000.0 / st_frames as f64, st_pres as f64 / 1000.0 / st_shown as f64);
                 }
-                (shown, present_us, st_at) = (0, 0, now);
+                (st_frames, st_shown, st_age, st_shown_age, st_dec, st_pres, st_at) = (0, 0, 0, 0, 0, 0, now);
+                rx.lost = 0;
             }
+
+            // Sleep until the socket or the window has something, or a timer is due.
+            let mut wait_us = 500_000u64.saturating_sub(now - last_hello).min(100_000);
+            if repeats > 0 { wait_us = wait_us.min(8_000u64.saturating_sub(now - last_input)); }
+            wait_readable2(sock.as_raw_fd(), win.fd(), wait_us.div_ceil(1000) as i32);
         }
-        stop.store(true, Ordering::Relaxed);
-        let _ = net.join();
         win.close();
         finish(0)
     }
