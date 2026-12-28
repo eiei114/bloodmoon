@@ -77,6 +77,7 @@ Add the Mac by its address in the launcher and click it. In the stream window, `
 | [The rewrite relay](docs/rewrite-relay.md) | Writing each part in Rust and in Blood in turns, and what that found |
 | [Troubleshooting](docs/troubleshooting.md) | When it does not connect, show or sound |
 | [Brand](docs/brand/README.md) | The icon and its colours |
+| [The introduction film](promo/README.md) | A 21 second film made with Bloodshot, and how to render it |
 | [README in Japanese](README.ja.md), [notes in Japanese](docs/notes-ja.md) | 日本語 |
 
 ## Rust and Blood
