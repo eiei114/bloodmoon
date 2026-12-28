@@ -1,6 +1,6 @@
 # Brand
 
-A blood moon: the moon in the colour of [Blood](https://github.com/anomalyco/blood), a drop in it. Dark ground, one red, in the manner of the icons of the Blood family.
+A blood moon: the full moon in an eclipse, red, with its seas and craters, the shadow still on one side and the first light on the other. One of the seas has the shape of a drop, for [Blood](https://github.com/anomalyco/blood). Dark ground and one red, in the manner of the icons of the Blood family.
 
 | File | For |
 |---|---|
@@ -12,7 +12,7 @@ A blood moon: the moon in the colour of [Blood](https://github.com/anomalyco/blo
 
 | Colour | |
 |---|---|
-| `#dc1f3a` | The red (lighter `#f43f58` towards the light, darker `#b3152d` away from it) |
+| `#dc1f3a` | The red (from `#ff6b5e` in the light to `#7d0d20` in the shadow; the seas are `#7d0d20`) |
 | `#0e0e0e` | The ground and the drop |
 | `#f4f1ea` | Text on the ground |
 
