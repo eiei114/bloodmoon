@@ -22,9 +22,9 @@ done
 
 # The moon's colour and height, from NASA's CGI Moon Kit (svs.gsfc.nasa.gov/4720). The height becomes a normal map.
 kit=https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a004700/a004720
-[ -s "$out/moon/color.tif" ] || curl -fsSL -o "$out/moon/color.tif" "$kit/lroc_color_poles_4k.tif"
-[ -s "$out/moon/height.tif" ] || curl -fsSL -o "$out/moon/height.tif" "$kit/ldem_16_uint.tif"
 if [ ! -s "$assets/moon-albedo.png" ] || [ ! -s "$assets/moon-normal.png" ]; then
+    [ -s "$out/moon/color.tif" ] || curl -fsSL -o "$out/moon/color.tif" "$kit/lroc_color_poles_4k.tif"
+    [ -s "$out/moon/height.tif" ] || curl -fsSL -o "$out/moon/height.tif" "$kit/ldem_16_uint.tif"
     ffmpeg -v error -y -i "$out/moon/color.tif" "$assets/moon-albedo.png"
     ffmpeg -v error -y -i "$out/moon/height.tif" -vf scale=4096:2048:flags=area -f rawvideo -pix_fmt gray16le "$out/moon/height.raw"
     python3 "$here/normal_map.py" "$out/moon/height.raw" "$out/moon/normal.raw"

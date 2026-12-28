@@ -1,5 +1,5 @@
 /// Blood Moon. The eclipsed moon turns while the edge of the shadow creeps over it: the 3D plate of
-/// the bloodmoon film. Reads target/bm-assets/moon-albedo.png and moon-normal.png (promo/build.py makes them).
+/// the bloodmoon film. Reads target/bm-assets/moon-albedo.png and moon-normal.png (promo/render.sh makes them).
 namespace bloodshot.bm_moon
 
 priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }

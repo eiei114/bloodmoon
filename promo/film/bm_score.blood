@@ -9,42 +9,54 @@ priv const LENGTH_MS: u64 = 24000
 /// The low end: hits under the cards, a pulse under the numbers. Bars are two seconds, counted from one.
 priv fn music() -> audio.Buffer {
     let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_phrygian(), ms(LENGTH_MS - 600))
-    score.space(1.5, 12.0, 0.62, 0.9)
-    let kit = audio.Rack.braun_kit().punch(0.8).tight(0.85)
-    let sub = audio.Rack.warm_analog_sub().tight(0.85).grit(0.45).bright(0.55)
-    // The same line an octave up with no sub in it: a phone has no speaker for 73 Hz.
-    let mid = audio.Rack.warm_analog_sub().tight(0.95).punch(0.9)
-    let saw = audio.ReeseTone { cutoff_hz: 1300.0, resonance: 0.25, grit: 0.5, reese_mix: 0.9, sub_mix: 0.0, env_amt: 1.6 }
+    // A short dark room. What stops, stops into it: no part of the pulse is cut dry.
+    score.space(0.9, 10.0, 0.72, 0.85)
+    let kit = audio.Rack.braun_kit().punch(0.8).tight(0.85).room(0.38)
+    let sub = audio.Rack.warm_analog_sub().tight(0.85).grit(0.45).bright(0.55).room(0.22)
+    // The same line an octave up with no sub in it: a phone has no speaker for 73 Hz. It is kept dark and well
+    // under the sub: a filter that opens on each note and shuts again, not a bare saw.
+    let mid = audio.Rack.warm_analog_sub().tight(0.95).punch(0.9).room(0.4)
+    let saw = audio.ReeseTone { cutoff_hz: 700.0, resonance: 0.32, grit: 0.6, detune_cents: 10.0, reese_mix: 0.9, sub_mix: 0.0, env_amt: 2.2 }
 
     // 1.5 s: the title.
     score.swell(audio.SwellCue { end_ns: ms(1500), len_ns: ms(900), gain_db: -10.0 })
-    score.boom(audio.BoomSpec { at_ns: ms(1500), midi: 26.0, decay_ms: 1500.0, room: 0.7 })
+    score.boom(audio.BoomSpec { at_ns: ms(1500), midi: 26.0, vel: 0.7, decay_ms: 1500.0, punch: 1.0, grit: 0.8, room: 0.85 })
 
     // 4.0 to 7.0 s: what it does. The pulse starts.
     score.drums(kit, .Kick, 3u32, 3u32, "x...x...x...x...", "9...7...8...7...")
     score.drums(kit, .Kick, 4u32, 4u32, "x...x...........", "9...7...........")
+    score.drums(kit, .Rim, 3u32, 3u32, "....x.......x...", "....6.......6...")
+    score.drums(kit, .Rim, 4u32, 4u32, "....x...........", "....6...........")
+    score.automate_ns(.ReeseCutoff, ms(6000), ms(7000), 700.0, 1150.0, .EaseIn)
     score.bass(sub, 3u32, 3u32, "1.111.111.111.11", "9.565.757.565.75", 2, 0.0)
-    score.reese(mid, 3u32, 3u32, "1.111.111.111.11", "9.565.757.565.75", 3, 0.0, saw)
+    score.reese(mid, 3u32, 3u32, "1.111.111.111.11", "5.333.434.333.43", 3, 0.0, saw)
     score.bass(sub, 4u32, 4u32, "1.111.11........", "9.565.75........", 2, 0.0)
-    score.reese(mid, 4u32, 4u32, "1.111.11........", "9.565.75........", 3, 0.0, saw)
+    score.reese(mid, 4u32, 4u32, "1.111.11........", "5.333.43........", 3, 0.0, saw)
 
     // 7.0 s: the red card, alone.
     score.swell(audio.SwellCue { end_ns: ms(7000), len_ns: ms(480), gain_db: -12.0 })
-    score.boom(audio.BoomSpec { at_ns: ms(7000), midi: 26.0, decay_ms: 800.0, vel: 0.95 })
+    score.boom(audio.BoomSpec { at_ns: ms(7000), midi: 26.0, decay_ms: 800.0, vel: 0.68, punch: 1.0, grit: 0.8, room: 0.85 })
 
     // 8.0 to 13.5 s: the numbers. Hats come in.
+    score.sidechain_pulse_ns(ms(8000), 1.0)
+    score.sidechain_pulse_ns(ms(11000), 1.0)
     score.drums(kit, .Kick, 5u32, 6u32, "x...x...x...x...", "9...7...8...7...")
     score.drums(kit, .Kick, 7u32, 7u32, "x...x...x.......", "9...7...8.......")
     score.drums(kit, .ClosedHat, 5u32, 6u32, "..x...x...x...x.", "..5...4...5...4.")
+    score.drums(kit, .Rim, 5u32, 6u32, "....x.......x...", "....6.......6...")
+    score.drums(kit, .Rim, 7u32, 7u32, "....x...........", "....6...........")
+    score.automate_ns(.ReeseCutoff, ms(8000), ms(8010), 700.0, 700.0, .Linear)
+    score.automate_ns(.ReeseCutoff, ms(12500), ms(13500), 700.0, 1150.0, .EaseIn)
     score.drums(kit, .ClosedHat, 7u32, 7u32, "..x...x...x.....", "..5...4...5.....")
     score.bass(sub, 5u32, 6u32, "1.111.111.111.11", "9.565.757.565.75", 2, 0.0)
-    score.reese(mid, 5u32, 6u32, "1.111.111.111.11", "9.565.757.565.75", 3, 0.0, saw)
+    score.reese(mid, 5u32, 6u32, "1.111.111.111.11", "5.333.434.333.43", 3, 0.0, saw)
     score.bass(sub, 7u32, 7u32, "1.111.111.11....", "9.565.757.56....", 2, 0.0)
-    score.reese(mid, 7u32, 7u32, "1.111.111.11....", "9.565.757.56....", 3, 0.0, saw)
+    score.reese(mid, 7u32, 7u32, "1.111.111.11....", "5.333.434.33....", 3, 0.0, saw)
 
-    // 14.0 s, after the silence: the turn. One hit and a held note, no pulse.
-    score.boom(audio.BoomSpec { at_ns: ms(14000), midi: 26.0, decay_ms: 1700.0, room: 0.7 })
-    score.braam(audio.BraamSpec { at_ns: ms(14000), dur_ns: ms(2400), midi: 26.0, vel: 0.26, swell_ms: 700.0, grit: 0.4 })
+    // 13.5 s: the pulse stops and its room empties. 14.0 s: the turn. One hit and a held note, no pulse.
+    score.boom(audio.BoomSpec { at_ns: ms(14000), midi: 26.0, vel: 0.8, decay_ms: 1700.0, punch: 1.0, grit: 0.8, room: 0.85 })
+    score.braam(audio.BraamSpec { at_ns: ms(14000), dur_ns: ms(2400), midi: 26.0, vel: 0.17, swell_ms: 1100.0, grit: 0.65, dissonant_st: 12.0, room: 0.9 })
+    score.braam(audio.BraamSpec { at_ns: ms(14000), dur_ns: ms(2400), midi: 50.0, vel: 0.12, swell_ms: 1300.0, grit: 0.8, dissonant_st: 7.0, room: 0.9 })
 
     // 17.0 to 20.5 s: three programs. The pulse again, with the note above pulling it forward.
     score.drums(kit, .Kick, 9u32, 9u32, "........x...x...", "........9...7...")
@@ -52,54 +64,100 @@ priv fn music() -> audio.Buffer {
     score.drums(kit, .Kick, 11u32, 11u32, "x...............", "9...............")
     score.drums(kit, .ClosedHat, 9u32, 9u32, "..........x...x.", "..........5...4.")
     score.drums(kit, .ClosedHat, 10u32, 10u32, "..x...x...x...x.", "..5...4...5...4.")
+    score.drums(kit, .Rim, 9u32, 9u32, "............x...", "............6...")
+    score.drums(kit, .Rim, 10u32, 10u32, "....x.......x...", "....6.......6...")
+    score.automate_ns(.ReeseCutoff, ms(17000), ms(17010), 700.0, 700.0, .Linear)
+    score.automate_ns(.ReeseCutoff, ms(19500), ms(20500), 700.0, 1150.0, .EaseIn)
     score.bass(sub, 9u32, 9u32, "........1.111.11", "........9.565.75", 2, 0.0)
-    score.reese(mid, 9u32, 9u32, "........1.111.11", "........9.565.75", 3, 0.0, saw)
+    score.reese(mid, 9u32, 9u32, "........1.111.11", "........5.333.43", 3, 0.0, saw)
     score.bass(sub, 10u32, 10u32, "1.111.112.222.22", "9.565.759.565.75", 2, 0.0)
-    score.reese(mid, 10u32, 10u32, "1.111.112.222.22", "9.565.759.565.75", 3, 0.0, saw)
+    score.reese(mid, 10u32, 10u32, "1.111.112.222.22", "5.333.435.333.43", 3, 0.0, saw)
     score.bass(sub, 11u32, 11u32, "1.11............", "9.56............", 2, 0.0)
-    score.reese(mid, 11u32, 11u32, "1.11............", "9.56............", 3, 0.0, saw)
+    score.reese(mid, 11u32, 11u32, "1.11............", "5.33............", 3, 0.0, saw)
 
     // 21.0 s: the name. The last hit rings out and is gone a second before the end.
     score.swell(audio.SwellCue { end_ns: ms(21000), len_ns: ms(440), gain_db: -9.0 })
-    score.boom(audio.BoomSpec { at_ns: ms(21000), midi: 26.0, decay_ms: 2100.0, vel: 1.1, room: 0.7 })
-    score.braam(audio.BraamSpec { at_ns: ms(21000), dur_ns: ms(1700), midi: 38.0, vel: 0.26, swell_ms: 300.0, grit: 0.3, dissonant_st: 0.0 })
+    score.boom(audio.BoomSpec { at_ns: ms(21000), midi: 26.0, decay_ms: 2100.0, vel: 1.1, punch: 1.0, grit: 0.8, room: 0.85 })
+    score.braam(audio.BraamSpec { at_ns: ms(21000), dur_ns: ms(1700), midi: 38.0, vel: 0.17, swell_ms: 500.0, grit: 0.55, dissonant_st: 12.0, room: 0.9 })
+    score.braam(audio.BraamSpec { at_ns: ms(21000), dur_ns: ms(1700), midi: 50.0, vel: 0.11, swell_ms: 700.0, grit: 0.8, dissonant_st: 7.0, room: 0.9 })
     score.tail_fade(ms(21900))
     score.bounce_raw(audio.KitBank.empty())
+}
+
+/// The middle of a hit, with no sub in it. A louder impact would only bring more sub, and the limiter would
+/// take the middle away again.
+priv fn body(mut tr: audio.sfx.Track, at_ns: u64, pitch: f64) {
+    tr.strike(at_ns, audio.sfx.ModalMaterial.Felt, 170.0 * pitch, 80.0, 0.55, 0.0, 2.1)
+    tr.strike(at_ns, audio.sfx.ModalMaterial.Wood, 290.0 * pitch, 150.0, 0.75, -0.1, 2.1)
+    tr.strike(at_ns, audio.sfx.ModalMaterial.Wood, 520.0 * pitch, 110.0, 0.8, 0.1, 1.3)
+    tr.strike(at_ns, audio.sfx.ModalMaterial.Metal, 1500.0 * pitch, 60.0, 0.9, 0.0, 0.7)
+}
+
+/// The edge of a hit on a card: wood and metal, short.
+priv fn crack(mut tr: audio.sfx.Track, at_ns: u64) {
+    tr.strike(at_ns, audio.sfx.ModalMaterial.Wood, 310.0, 70.0, 0.8, 0.0, 1.1)
+    tr.strike(at_ns, audio.sfx.ModalMaterial.Metal, 1750.0, 34.0, 0.9, 0.0, 0.5)
+}
+
+/// A number lands: a stamp with a wooden body, loud enough to be heard over the kick it falls on.
+priv fn thump(mut tr: audio.sfx.Track, at_ns: u64) {
+    tr.stamp_thunk(at_ns, 0.0, 1.5)
+    tr.strike(at_ns, audio.sfx.ModalMaterial.Wood, 180.0, 120.0, 0.5, 0.0, 0.9)
+    tr.strike(at_ns, audio.sfx.ModalMaterial.Wood, 520.0, 40.0, 0.8, 0.0, 0.6)
 }
 
 /// The small sounds, each on the thing it belongs to.
 priv fn foley(mut tr: audio.sfx.Track) {
     // The command is typed: nine keys, then the return key, harder.
     for i in 0..9 {
-        tr.key_tick(ms(250 + i * 85), -0.12 + 0.03 * i.to_f32(), 1.3)
+        let pan = -0.12 + 0.03 * i.to_f32()
+        tr.key_tick(ms(250 + i * 85), pan, 1.9)
+        tr.strike(ms(250 + i * 85), audio.sfx.ModalMaterial.Metal, 2400.0, 12.0, 0.9, pan, 0.22)
     }
-    tr.key_tick(ms(1100), 0.0, 2.0)
+    tr.key_tick(ms(1100), 0.0, 2.8)
+    tr.strike(ms(1100), audio.sfx.ModalMaterial.Wood, 190.0, 60.0, 0.5, 0.0, 0.8)
+    // The four hits have a body a small speaker can play: felt, wood and a metal edge over the sub.
+    tr.add_cinema_impact(1.5, 1.0, -5.0)
+    tr.add_cinema_impact(7.0, 1.15, -4.0)
+    tr.add_cinema_impact(14.0, 0.95, -4.0)
+    tr.add_cinema_impact(21.0, 0.85, -3.0)
+    body(mut tr, ms(1500), 1.0)
+    body(mut tr, ms(7000), 1.2)
+    crack(mut tr, ms(7000))
+    crack(mut tr, ms(14000))
+    tr.add_bronze_gong(ms(1500), 0.17)
     tr.add_anticipation_riser(4.0, 0.36, -12.0)
     // A number lands; the smaller one that replaces it rings.
-    tr.stamp_thunk(ms(8000), 0.0, 0.8)
-    tr.chime(ms(9500), 1174.66, 700.0, 0.25, 0.0, 0.8)
-    tr.stamp_thunk(ms(11000), 0.0, 0.8)
-    tr.chime(ms(12500), 1760.0, 700.0, 0.25, 0.0, 0.7)
+    thump(mut tr, ms(8000))
+    tr.chime(ms(9500), 1174.66, 760.0, 0.25, -0.1, 0.58)
+    thump(mut tr, ms(11000))
+    tr.chime(ms(12500), 1396.91, 760.0, 0.25, 0.1, 0.52)
     // The breath in after the silence.
-    tr.add_anticipation_riser(14.0, 0.24, -10.0)
+    tr.add_anticipation_riser(14.0, 0.18, -10.0)
+    // The second line of the turn, a second later.
+    tr.stamp_thunk(ms(15000), 0.0, 1.1)
+    tr.add_harmonic_tick(15.0, 293.66, 0.0, -5.0)
     // Three rows, one a beat.
     tr.add_anticipation_riser(17.0, 0.30, -12.0)
-    tr.add_harmonic_tick(17.0, 587.33, -0.20, -5.0)
-    tr.add_harmonic_tick(17.5, 698.46, 0.0, -5.0)
-    tr.add_harmonic_tick(18.0, 880.0, 0.20, -5.0)
-    tr.add_harmonic_tick(19.0, 1174.66, 0.0, -4.0)
+    tr.add_harmonic_tick(17.0, 587.33, -0.20, -1.0)
+    tr.add_harmonic_tick(17.5, 698.46, 0.0, -2.0)
+    tr.add_harmonic_tick(18.0, 880.0, 0.20, -2.0)
+    tr.add_harmonic_tick(19.0, 1174.66, 0.0, -1.5)
     tr.add_anticipation_riser(21.0, 0.36, -9.0)
 }
 
 priv fn soundtrack() -> bloodshot.MixBounce {
     let mix = bloodshot.MixGraph.new(ms(LENGTH_MS), 48000u32)
     mix.target_lufs = -15.0
-    mix.max_dbtp = -1.5
+    mix.max_dbtp = -2.0
     mix.early_reflections_mix = 0.0
+    // The small sounds get a little of a room too; the low end has its own.
+    mix.set_reverb_sends(0.0, 0.0, 0.2)
     let low = music()
-    // The pulse is cut dead at 13.5 s: half a second of nothing before the turn.
-    mix.add_music(low, 0, 0, ms(13500), 0.0)
-    mix.add_music(low, ms(13990), ms(13990), ms(LENGTH_MS), 0.0)
+    // The room is let ring for a tenth of a second after the pulse stops at 13.5 s, then shut: a fifth of a
+    // second of nothing before the breath in.
+    mix.add_music(low, 0, 0, ms(13620), 0.0)
+    mix.add_music(low, ms(13900), ms(13900), ms(LENGTH_MS), 0.0)
     foley(mut mix.foley)
     mix.bounce_report()
 }
