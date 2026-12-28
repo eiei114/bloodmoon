@@ -69,7 +69,7 @@ With [mise](https://mise.jdx.dev) (`mise.toml` pins Blood 0.0.23):
 ```sh
 mise install
 mise run build
-mise run install    # login service on macOS, application menu entry on Linux
+mise run install    # login service on macOS, package under ~/.local on Linux
 ```
 
 `mise run package` builds a package for this machine: a DMG of the sender on macOS, or a relocatable Linux tar.gz with the launcher, stream window, wgpu-native, icons and an `install.sh`.

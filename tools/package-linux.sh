@@ -88,6 +88,7 @@ case "$PREFIX" in
     /*) ;;
     *) PREFIX="$PWD/$PREFIX" ;;
 esac
+PREFIX=${PREFIX%/}
 
 if [ "$MODE" = remove ]; then
     rm -f "$PREFIX/bin/bloodmoon" \
@@ -100,6 +101,23 @@ if [ "$MODE" = remove ]; then
     rmdir "$PREFIX/share/licenses/bloodmoon" 2>/dev/null || true
     echo "removed bloodmoon from $PREFIX"
     exit 0
+fi
+
+# Check the libraries the binaries need before copying anything. The bundled wgpu-native is found
+# through the same library path the launcher wrapper uses.
+if command -v ldd >/dev/null 2>&1; then
+    MISSING=$(LD_LIBRARY_PATH="$BASE/lib/bloodmoon${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        ldd "$BASE/lib/bloodmoon/bloodmoon" "$BASE/lib/bloodmoon/bloodmoon-view" 2>/dev/null \
+        | awk '/not found/ { print $1 }' | sort -u)
+    if [ -n "$MISSING" ]; then
+        echo "bloodmoon: missing runtime libraries:" >&2
+        printf '%s\n' "$MISSING" | sed 's/^/  /' >&2
+        if command -v pacman >/dev/null 2>&1; then
+            echo "On Arch, install them with:" >&2
+            echo "  sudo pacman -S --needed sdl3 ffmpeg opus libglvnd wayland libva intel-media-driver" >&2
+        fi
+        exit 1
+    fi
 fi
 
 mkdir -p "$PREFIX/bin" "$PREFIX/lib/bloodmoon" "$PREFIX/share/applications" \
@@ -120,7 +138,15 @@ sed "s|@PREFIX@|$PREFIX|g" "$BASE/share/applications/dev.bloodmoon.view.desktop.
     > "$PREFIX/share/applications/dev.bloodmoon.view.desktop"
 command -v update-desktop-database >/dev/null && update-desktop-database "$PREFIX/share/applications" 2>/dev/null || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
-echo "installed bloodmoon under $PREFIX; run $PREFIX/bin/bloodmoon"
+echo "installed bloodmoon under $PREFIX"
+case ":$PATH:" in
+    *":$PREFIX/bin:"*) echo "run: bloodmoon" ;;
+    *)
+        echo "note: $PREFIX/bin is not in PATH; add it with:"
+        echo "  export PATH=\"$PREFIX/bin:\$PATH\""
+        echo "or run: $PREFIX/bin/bloodmoon"
+        ;;
+esac
 EOF
 chmod 755 "$STAGE/install.sh"
 

@@ -69,7 +69,7 @@ tools/build-ui-blood.sh
 ```sh
 mise install
 mise run build
-mise run install    # macOSはログイン常駐、Linuxはアプリケーションメニュー登録
+mise run install    # macOSはログイン常駐、Linuxは~/.localへパッケージ導入
 ```
 
 `mise run package`でこのマシン向けのパッケージを作る。macOSは送信側のDMG、Linuxはランチャー・配信ウィンドウ・wgpu-native・アイコン・`install.sh`をまとめた移動可能な tar.gz。

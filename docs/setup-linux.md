@@ -57,13 +57,15 @@ tools/build-ui-blood.sh     # ui-blood/bin/bloodmoon
 
 The launcher starts the viewer that lies beside it in the same checkout (`view-blood/bin/bloodmoon-view`); `BLOODMOON_VIEW` names another one.
 
-To have it in the application menu, with its icon:
+To install it, build the package and put it under `~/.local`:
 
 ```sh
-mise run install            # or: tools/install-linux-desktop.sh
+mise run install            # builds, packages and installs under ~/.local
 ```
 
-This writes a desktop entry for the launcher, one that gives the stream window its icon, and the icon itself, all under `~/.local/share`. `tools/install-linux-desktop.sh remove` (or `mise run install -- remove`) takes them out again.
+This installs `~/.local/bin/bloodmoon`, the binaries and `libwgpu_native.so` under `~/.local/lib/bloodmoon`, the icons, and desktop entries for the launcher and stream window. Use `mise run install -- --prefix /path` (or `PREFIX=/path`) for another prefix. If that prefix's `bin` directory is not in `PATH`, the installer prints the `export PATH=...` line to add. `mise run install -- remove` removes the installed files.
+
+For development from the checkout, `mise run install:desktop` (or `tools/install-linux-desktop.sh`) writes desktop entries pointing directly at this checkout's binaries instead. `tools/install-linux-desktop.sh remove` takes those out again.
 
 ## Package
 
@@ -80,7 +82,7 @@ cd bloodmoon-0.1.0-linux-x86_64
 ~/.local/bin/bloodmoon
 ```
 
-The system packages (SDL3, FFmpeg, Opus, EGL/GLES, Wayland, libva and the VAAPI driver) are not bundled. `./install.sh --remove --prefix ~/.local` removes the installed files.
+The system packages (SDL3, FFmpeg, Opus, EGL/GLES, Wayland, libva and the VAAPI driver) are not bundled. `install.sh` checks the binaries with `ldd` before copying anything; if a library is missing it prints the missing files and, on Arch, a `pacman -S --needed` command. `./install.sh --remove --prefix ~/.local` removes the installed files.
 
 ## Hyprland: less waiting in fullscreen
 
