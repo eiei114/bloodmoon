@@ -110,6 +110,7 @@ No difference outside the spread. The rounds before this one are in [rewrite-rel
 - [bench/meas.sh](../bench/meas.sh) reads CPU and memory of a process on Linux.
 - [bench/tone-check.py](../bench/tone-check.py) and [audio-check.py](../bench/audio-check.py) check a recording of the sound (for example from `parec --monitor-stream`).
 - `make capdump` builds a tool that captures and encodes on the Mac without a network.
+- `make probe` builds `build/probe`, which sends a pointer position, a key or a click to a sender without opening a window: `build/probe 127.0.0.1 move 20000 20000` puts the pointer at (461, 300) on a 1512 x 982 display.
 
 The scripts in `bench/` are the ones I used and assume my setup: an ssh host named `omarchy` and the checkout in `~/Projects/bloodmoon` there.
 

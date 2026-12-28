@@ -1,4 +1,6 @@
-# bloodmoon
+<p align="center"><img src="docs/brand/bloodmoon-icon.svg" width="128" alt=""></p>
+
+<h1 align="center">bloodmoon</h1>
 
 MacをLinuxのデスクトップから操作する、小さな画面配信のペアとランチャー。[Blood](https://github.com/anomalyco/blood)で書いてある。
 

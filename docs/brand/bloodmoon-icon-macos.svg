@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="bloodmoon">
+<title>bloodmoon</title>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#191919"/><stop offset="1" stop-color="#0a0a0a"/></linearGradient>
+<radialGradient id="glow" cx="512" cy="512" r="430" gradientUnits="userSpaceOnUse"><stop offset="0.66" stop-color="#dc1f3a" stop-opacity="0.26"/><stop offset="1" stop-color="#dc1f3a" stop-opacity="0"/></radialGradient>
+<radialGradient id="moon" cx="400" cy="380" r="520" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#f43f58"/><stop offset="0.55" stop-color="#dc1f3a"/><stop offset="1" stop-color="#b3152d"/></radialGradient>
+</defs>
+<g transform="translate(100 100) scale(0.8046875)">
+<rect width="1024" height="1024" rx="230.4" fill="url(#bg)"/>
+<circle cx="512" cy="512" r="430" fill="url(#glow)"/>
+<circle cx="512" cy="512" r="300" fill="url(#moon)"/>
+<path d="M 512 212 A 300 300 0 0 1 512 812 A 168 300 0 0 0 512 212 Z" fill="#000" fill-opacity="0.24"/>
+<path d="M 496.19 334.3 Q 512 304.2 527.81 334.3 L 628.85 526.6 A 132 132 0 1 1 395.15 526.6 Z" fill="#0e0e0e"/>
+</g>
+</svg>

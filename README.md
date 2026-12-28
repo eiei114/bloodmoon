@@ -1,4 +1,6 @@
-# bloodmoon
+<p align="center"><img src="docs/brand/bloodmoon-icon.svg" width="128" alt=""></p>
+
+<h1 align="center">bloodmoon</h1>
 
 Operate a Mac from a Linux desktop. A small screen-streaming pair and a launcher, written in [Blood](https://github.com/anomalyco/blood).
 
@@ -74,6 +76,7 @@ Add the Mac by its address in the launcher and click it. In the stream window, `
 | [Measurements](docs/measurements.md) | Every number and how it was taken |
 | [The rewrite relay](docs/rewrite-relay.md) | Writing each part in Rust and in Blood in turns, and what that found |
 | [Troubleshooting](docs/troubleshooting.md) | When it does not connect, show or sound |
+| [Brand](docs/brand/README.md) | The icon and its colours |
 | [README in Japanese](README.ja.md), [notes in Japanese](docs/notes-ja.md) | 日本語 |
 
 ## Rust and Blood

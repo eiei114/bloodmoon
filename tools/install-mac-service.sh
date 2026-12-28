@@ -33,13 +33,23 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <key>CFBundleIdentifier</key><string>$LABEL</string>
 <key>CFBundleName</key><string>bloodmoon-send</string>
 <key>CFBundleExecutable</key><string>bloodmoon-send-service</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4</string>
-<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleShortVersionString</key><string>0.5</string>
+<key>CFBundleVersion</key><string>5</string>
 <key>NSAudioCaptureUsageDescription</key><string>Sends the sound of this Mac to the bloodmoon viewer.</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
 EOF
+# The icon: an .icns made from the 1024 pixel picture in docs/brand.
+ICONSET=$(mktemp -d)/AppIcon.iconset
+mkdir -p "$ICONSET" "$APP/Contents/Resources"
+for size in 16 32 128 256 512; do
+    sips -z $size $size "$ROOT/docs/brand/bloodmoon-icon-macos-1024.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+    sips -z $((size * 2)) $((size * 2)) "$ROOT/docs/brand/bloodmoon-icon-macos-1024.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+rm -rf "$(dirname "$ICONSET")"
 IDENTITY=${BLOODMOON_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/"/ { print $2; exit }')}
 codesign --force --sign "${IDENTITY:--}" --identifier "$LABEL" "$APP" 2>/dev/null || { IDENTITY=; codesign --force --sign - --identifier "$LABEL" "$APP" 2>/dev/null; }
 echo "signed: ${IDENTITY:-ad hoc}"

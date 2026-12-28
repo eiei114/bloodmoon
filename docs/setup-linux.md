@@ -46,17 +46,13 @@ tools/build-ui-blood.sh     # ui-blood/bin/bloodmoon
 
 The launcher starts the viewer that lies beside it in the same checkout (`view-blood/bin/bloodmoon-view`); `BLOODMOON_VIEW` names another one.
 
-A desktop entry, for the application menu (`~/.local/share/applications/bloodmoon.desktop`):
+To have it in the application menu, with its icon:
 
-```ini
-[Desktop Entry]
-Type=Application
-Name=bloodmoon
-Comment=Stream a Mac running bloodmoon-send
-Exec=/path/to/bloodmoon/ui-blood/bin/bloodmoon
-Terminal=false
-Categories=Network;RemoteAccess;
+```sh
+tools/install-linux-desktop.sh
 ```
+
+This writes a desktop entry for the launcher, one that gives the stream window its icon, and the icon itself, all under `~/.local/share`. `tools/install-linux-desktop.sh remove` takes them out again.
 
 ## Hyprland: less waiting in fullscreen
 
