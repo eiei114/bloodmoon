@@ -64,6 +64,16 @@ tools/build-ui-blood.sh
 
 Add the Mac by its address in the launcher and click it. In the stream window, `Ctrl+Alt+Shift+Q` ends the stream, `Ctrl+Alt+Shift+X` switches fullscreen, and `Ctrl+Alt+Shift+G` grabs the keyboard so that Super reaches the Mac as Command. When the window loses focus (another window, another workspace, minimized), the stream pauses and the Mac stops capturing and sending until focus comes back. More in [docs/usage.md](docs/usage.md).
 
+With [mise](https://mise.jdx.dev) (`mise.toml` pins Blood 0.0.23):
+
+```sh
+mise install
+mise run build
+mise run install    # login service on macOS, application menu entry on Linux
+```
+
+`mise run package` builds a package for this machine: a DMG of the sender on macOS, or a relocatable Linux tar.gz with the launcher, stream window, wgpu-native, icons and an `install.sh`.
+
 ## Documentation
 
 | | |

@@ -1,0 +1,46 @@
+[tools]
+"github:anomalyco/blood" = "0.0.23"
+
+[tasks.build]
+description = "Build bloodmoon for this operating system"
+run = "bash tools/build.sh"
+
+[tasks."build:send"]
+description = "Build the macOS sender"
+run = "bash tools/build-send-blood.sh"
+
+[tasks."build:view"]
+description = "Build the Linux stream window"
+run = "bash tools/build-view-blood.sh"
+
+[tasks."build:ui"]
+description = "Build the Linux launcher"
+run = "bash tools/build-ui-blood.sh"
+
+[tasks.install]
+description = "Install bloodmoon for this operating system"
+run = "bash tools/install.sh"
+
+[tasks."install:mac"]
+description = "Install the macOS sender as a login service"
+run = "bash tools/install-mac-service.sh"
+
+[tasks."install:desktop"]
+description = "Install the Linux desktop entries and icon"
+run = "bash tools/install-linux-desktop.sh"
+
+[tasks.package]
+description = "Build a package for this operating system"
+run = "bash tools/package.sh"
+
+[tasks."package:dmg"]
+description = "Build a DMG of bloodmoon-send (macOS only)"
+run = "bash tools/package-mac-dmg.sh"
+
+[tasks."package:linux"]
+description = "Build a relocatable Linux tar.gz package"
+run = "bash tools/package-linux.sh"
+
+[tasks.clean]
+description = "Remove build outputs and packages"
+run = "rm -rf build dist view-blood/bin view-blood/vendor/lib view-blood/consts.blood ui-blood/bin send-blood/bin send-blood/vendor/lib"

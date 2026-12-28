@@ -14,7 +14,7 @@ Tested on one setup: Arch Linux (Omarchy) with Hyprland, an Intel GPU with VAAPI
   ```
 
   (`intel-media-driver` is the VAAPI driver for Intel; use the one for your GPU. clang must be 19 or later.)
-- [Blood](https://github.com/anomalyco/blood) 0.0.23. The build scripts call it through [mise](https://mise.jdx.dev) as `mise x github:anomalyco/blood@0.0.23 -- blood`; set `BLOOD` to another command to use your own install.
+- [Blood](https://github.com/anomalyco/blood) 0.0.23. The build scripts call it through [mise](https://mise.jdx.dev) as `mise x github:anomalyco/blood@0.0.23 -- blood`; set `BLOOD` to another command to use your own install. The repository's `mise.toml` pins the same version, so `mise install` fetches it.
 - For the launcher only, because Blood's `pkg/ui` builds on Linux only inside the Blood workspace:
   - a checkout of Blood at the same tag:
 
@@ -27,6 +27,17 @@ Tested on one setup: Arch Linux (Omarchy) with Hyprland, an Intel GPU with VAAPI
 - The key, the same file as on the Mac: `~/.config/bloodmoon/key`, 64 hex characters, mode 600.
 
 ## Build
+
+With [mise](https://mise.jdx.dev):
+
+```sh
+mise install
+mise run build              # the C core, viewer and launcher
+mise run build:view         # viewer only
+mise run build:ui           # launcher only
+```
+
+Or with the scripts directly:
 
 ```sh
 make                        # the C core
@@ -49,10 +60,27 @@ The launcher starts the viewer that lies beside it in the same checkout (`view-b
 To have it in the application menu, with its icon:
 
 ```sh
-tools/install-linux-desktop.sh
+mise run install            # or: tools/install-linux-desktop.sh
 ```
 
-This writes a desktop entry for the launcher, one that gives the stream window its icon, and the icon itself, all under `~/.local/share`. `tools/install-linux-desktop.sh remove` takes them out again.
+This writes a desktop entry for the launcher, one that gives the stream window its icon, and the icon itself, all under `~/.local/share`. `tools/install-linux-desktop.sh remove` (or `mise run install -- remove`) takes them out again.
+
+## Package
+
+```sh
+mise run package:linux      # or: mise run package
+```
+
+This writes `dist/bloodmoon-<version>-linux-<arch>.tar.gz` with the launcher, the viewer, `libwgpu_native.so`, the icons, desktop entries and an `install.sh`. Extract it and install under a prefix (`~/.local` by default):
+
+```sh
+tar -xzf bloodmoon-0.1.0-linux-x86_64.tar.gz
+cd bloodmoon-0.1.0-linux-x86_64
+./install.sh --prefix ~/.local
+~/.local/bin/bloodmoon
+```
+
+The system packages (SDL3, FFmpeg, Opus, EGL/GLES, Wayland, libva and the VAAPI driver) are not bundled. `./install.sh --remove --prefix ~/.local` removes the installed files.
 
 ## Hyprland: less waiting in fullscreen
 
