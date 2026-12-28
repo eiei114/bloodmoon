@@ -1,0 +1,153 @@
+/// Blood Moon Score. The sound of the bloodmoon film: 24 seconds at 120 BPM in D, all synthesized.
+/// A beat is half a second and the picture is cut on it. Writes target/bm-assets/score.wav.
+namespace bloodshot.bm_score
+
+priv fn ms(n: u64) -> u64 { bloodshot.ms(n) }
+
+priv const LENGTH_MS: u64 = 24000
+
+/// The low end: hits under the cards, a pulse under the numbers. Bars are two seconds, counted from one.
+priv fn music() -> audio.Buffer {
+    let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_phrygian(), ms(LENGTH_MS - 600))
+    score.space(1.5, 12.0, 0.62, 0.9)
+    let kit = audio.Rack.braun_kit().punch(0.8).tight(0.85)
+    let sub = audio.Rack.warm_analog_sub().tight(0.85).grit(0.45).bright(0.55)
+    // The same line an octave up with no sub in it: a phone has no speaker for 73 Hz.
+    let mid = audio.Rack.warm_analog_sub().tight(0.95).punch(0.9)
+    let saw = audio.ReeseTone { cutoff_hz: 1300.0, resonance: 0.25, grit: 0.5, reese_mix: 0.9, sub_mix: 0.0, env_amt: 1.6 }
+
+    // 1.5 s: the title.
+    score.swell(audio.SwellCue { end_ns: ms(1500), len_ns: ms(900), gain_db: -10.0 })
+    score.boom(audio.BoomSpec { at_ns: ms(1500), midi: 26.0, decay_ms: 1500.0, room: 0.7 })
+
+    // 4.0 to 7.0 s: what it does. The pulse starts.
+    score.drums(kit, .Kick, 3u32, 3u32, "x...x...x...x...", "9...7...8...7...")
+    score.drums(kit, .Kick, 4u32, 4u32, "x...x...........", "9...7...........")
+    score.bass(sub, 3u32, 3u32, "1.111.111.111.11", "9.565.757.565.75", 2, 0.0)
+    score.reese(mid, 3u32, 3u32, "1.111.111.111.11", "9.565.757.565.75", 3, 0.0, saw)
+    score.bass(sub, 4u32, 4u32, "1.111.11........", "9.565.75........", 2, 0.0)
+    score.reese(mid, 4u32, 4u32, "1.111.11........", "9.565.75........", 3, 0.0, saw)
+
+    // 7.0 s: the red card, alone.
+    score.swell(audio.SwellCue { end_ns: ms(7000), len_ns: ms(480), gain_db: -12.0 })
+    score.boom(audio.BoomSpec { at_ns: ms(7000), midi: 26.0, decay_ms: 800.0, vel: 0.95 })
+
+    // 8.0 to 13.5 s: the numbers. Hats come in.
+    score.drums(kit, .Kick, 5u32, 6u32, "x...x...x...x...", "9...7...8...7...")
+    score.drums(kit, .Kick, 7u32, 7u32, "x...x...x.......", "9...7...8.......")
+    score.drums(kit, .ClosedHat, 5u32, 6u32, "..x...x...x...x.", "..5...4...5...4.")
+    score.drums(kit, .ClosedHat, 7u32, 7u32, "..x...x...x.....", "..5...4...5.....")
+    score.bass(sub, 5u32, 6u32, "1.111.111.111.11", "9.565.757.565.75", 2, 0.0)
+    score.reese(mid, 5u32, 6u32, "1.111.111.111.11", "9.565.757.565.75", 3, 0.0, saw)
+    score.bass(sub, 7u32, 7u32, "1.111.111.11....", "9.565.757.56....", 2, 0.0)
+    score.reese(mid, 7u32, 7u32, "1.111.111.11....", "9.565.757.56....", 3, 0.0, saw)
+
+    // 14.0 s, after the silence: the turn. One hit and a held note, no pulse.
+    score.boom(audio.BoomSpec { at_ns: ms(14000), midi: 26.0, decay_ms: 1700.0, room: 0.7 })
+    score.braam(audio.BraamSpec { at_ns: ms(14000), dur_ns: ms(2400), midi: 26.0, vel: 0.26, swell_ms: 700.0, grit: 0.4 })
+
+    // 17.0 to 20.5 s: three programs. The pulse again, with the note above pulling it forward.
+    score.drums(kit, .Kick, 9u32, 9u32, "........x...x...", "........9...7...")
+    score.drums(kit, .Kick, 10u32, 10u32, "x...x...x...x...", "9...7...8...7...")
+    score.drums(kit, .Kick, 11u32, 11u32, "x...............", "9...............")
+    score.drums(kit, .ClosedHat, 9u32, 9u32, "..........x...x.", "..........5...4.")
+    score.drums(kit, .ClosedHat, 10u32, 10u32, "..x...x...x...x.", "..5...4...5...4.")
+    score.bass(sub, 9u32, 9u32, "........1.111.11", "........9.565.75", 2, 0.0)
+    score.reese(mid, 9u32, 9u32, "........1.111.11", "........9.565.75", 3, 0.0, saw)
+    score.bass(sub, 10u32, 10u32, "1.111.112.222.22", "9.565.759.565.75", 2, 0.0)
+    score.reese(mid, 10u32, 10u32, "1.111.112.222.22", "9.565.759.565.75", 3, 0.0, saw)
+    score.bass(sub, 11u32, 11u32, "1.11............", "9.56............", 2, 0.0)
+    score.reese(mid, 11u32, 11u32, "1.11............", "9.56............", 3, 0.0, saw)
+
+    // 21.0 s: the name. The last hit rings out and is gone a second before the end.
+    score.swell(audio.SwellCue { end_ns: ms(21000), len_ns: ms(440), gain_db: -9.0 })
+    score.boom(audio.BoomSpec { at_ns: ms(21000), midi: 26.0, decay_ms: 2100.0, vel: 1.1, room: 0.7 })
+    score.braam(audio.BraamSpec { at_ns: ms(21000), dur_ns: ms(1700), midi: 38.0, vel: 0.26, swell_ms: 300.0, grit: 0.3, dissonant_st: 0.0 })
+    score.tail_fade(ms(21900))
+    score.bounce_raw(audio.KitBank.empty())
+}
+
+/// The small sounds, each on the thing it belongs to.
+priv fn foley(mut tr: audio.sfx.Track) {
+    // The command is typed: nine keys, then the return key, harder.
+    for i in 0..9 {
+        tr.key_tick(ms(250 + i * 85), -0.12 + 0.03 * i.to_f32(), 1.3)
+    }
+    tr.key_tick(ms(1100), 0.0, 2.0)
+    tr.add_anticipation_riser(4.0, 0.36, -12.0)
+    // A number lands; the smaller one that replaces it rings.
+    tr.stamp_thunk(ms(8000), 0.0, 0.8)
+    tr.chime(ms(9500), 1174.66, 700.0, 0.25, 0.0, 0.8)
+    tr.stamp_thunk(ms(11000), 0.0, 0.8)
+    tr.chime(ms(12500), 1760.0, 700.0, 0.25, 0.0, 0.7)
+    // The breath in after the silence.
+    tr.add_anticipation_riser(14.0, 0.24, -10.0)
+    // Three rows, one a beat.
+    tr.add_anticipation_riser(17.0, 0.30, -12.0)
+    tr.add_harmonic_tick(17.0, 587.33, -0.20, -5.0)
+    tr.add_harmonic_tick(17.5, 698.46, 0.0, -5.0)
+    tr.add_harmonic_tick(18.0, 880.0, 0.20, -5.0)
+    tr.add_harmonic_tick(19.0, 1174.66, 0.0, -4.0)
+    tr.add_anticipation_riser(21.0, 0.36, -9.0)
+}
+
+priv fn soundtrack() -> bloodshot.MixBounce {
+    let mix = bloodshot.MixGraph.new(ms(LENGTH_MS), 48000u32)
+    mix.target_lufs = -15.0
+    mix.max_dbtp = -1.5
+    mix.early_reflections_mix = 0.0
+    let low = music()
+    // The pulse is cut dead at 13.5 s: half a second of nothing before the turn.
+    mix.add_music(low, 0, 0, ms(13500), 0.0)
+    mix.add_music(low, ms(13990), ms(13990), ms(LENGTH_MS), 0.0)
+    foley(mut mix.foley)
+    mix.bounce_report()
+}
+
+@derive(Copy)
+pub struct Dark {}
+
+impl bloodshot.Painter for Dark {
+    fn draw(r: Dark, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+        v.stack("root", ui.Box { style: st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => }
+    }
+}
+
+priv fn build_scene(path: str) -> bloodshot.Scene<Dark> needs { std.sys.Fs, std.sys.Stdio } fails { bloodshot.Error } {
+    let out = soundtrack()
+    let r = out.report
+    std.sys.Stdio.eprintln("score: ${r.audio.integrated_lufs} LUFS, peak ${r.audio.true_peak_dbtp} dBTP, music ${r.music_rms_dbfs} dBFS, foley ${r.foley_rms_dbfs} dBFS, clipped ${r.clipped_samples}")
+    bloodshot.write_wav_i24(path, out.buffer)?
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Typed")
+    seq.seek(ms(1500))
+    let _ = seq.beat("Title")
+    seq.seek(ms(LENGTH_MS))
+    bloodshot.Scene<Dark> {
+        title: "Blood Moon Score", duration_ns: ms(LENGTH_MS), tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec.hd1080p60(), rig: Dark {}, audio: [bloodshot.AudioClip.single(path)]
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(build_scene("target/bm-assets/score.wav")?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Blood Moon Score: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}
