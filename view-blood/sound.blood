@@ -134,6 +134,21 @@ pub fn Sound.push(mut s: Sound, pcm: [u8], follows: bool) needs { SdlAudio } {
     let _ = SdlAudio.put(s.stream, pcm[cut..pcm.len()], (pcm.len() - cut).to_i32())
 }
 
+/// Drops what is queued and starts the cushion over, for when the stream pauses and resumes.
+pub fn Sound.reset(mut s: Sound) needs { SdlAudio } {
+    if s.stream != 0 { let _ = SdlAudio.clear(s.stream) }
+    s.low = NEVER
+    s.seen = 0
+    s.calm = 0
+    s.patience = 11520000
+    s.skip = 0
+    s.cushion = s.floor
+    s.st_count = 0
+    s.st_queued = 0
+    s.st_late = 0
+    s.st_shortened = 0
+}
+
 pub fn Sound.close(mut s: Sound) needs { SdlAudio } {
     if s.stream != 0 { SdlAudio.destroy(s.stream) }
     s.stream = 0

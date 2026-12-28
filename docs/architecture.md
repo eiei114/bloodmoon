@@ -42,6 +42,7 @@ The encode time belongs to the hardware and depends on the resolution: 3.4 ms at
 - **One thread** sleeps until the socket or the window has something. A decoded picture goes to the screen without a hand-over between threads (0.29 ms from decoded to shown, against 0.45 ms with a network thread).
 - **The picture is never copied through main memory.** The VAAPI surface goes to OpenGL as two dmabufs (luma, chroma) and a shader converts the colours. Against reading each picture back and uploading it: 5.3 % instead of 10.8 % CPU, 43 MB instead of 61 MB.
 - **Only the newest picture is shown.** One that is still waiting when the next arrives is skipped.
+- **The stream pauses while the window is not focused.** On focus loss the viewer sends the release-all input, then bye, clears its frame and sound state and stops sending hello and input; the sender stops capture and sound on the bye. On focus gain the viewer starts over with a hello, and the sender starts capture and requests a keyframe; input numbering continues from where it left off.
 - **Input goes out at once**, and the last datagram twice more 8 ms apart. Every input datagram carries the last 16 events, numbered, so a lost datagram loses nothing and a repeated one does nothing.
 
 ## The path of a sound

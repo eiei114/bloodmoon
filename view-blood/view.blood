@@ -79,6 +79,22 @@ pub fn Rx.take(mut rx: Rx, o: Opened, plain: Vec<u8>) -> u64 {
     rx.cur_len
 }
 
+/// Forgets the frame in progress, for when the stream pauses and starts over.
+priv fn Rx.reset(mut rx: Rx) {
+    rx.sender_session = 0u32
+    rx.sender_counter = 0
+    rx.last_done = 0u32
+    rx.need_key = true
+    rx.ask_key = false
+    rx.cur_id = 0u32
+    rx.cur_cnt = 0
+    rx.cur_got = 0
+    rx.cur_len = 0
+    rx.cur_key = false
+    rx.cur_capture = 0
+    rx.lost = 0
+}
+
 priv fn left(deadline_us: u64, elapsed_us: u64) -> u64 {
     if elapsed_us >= deadline_us { 0 } else { deadline_us - elapsed_us }
 }
@@ -178,95 +194,107 @@ priv fn stream(args: Vec<str>, key: Vec<u8>, host: std.sys.SocketAddr) -> u8
     let st_shown_age: u64 = 0
     let pending_capture: u64 = 0
     let st_at: u64 = Core.mono_us()
+    // Not focused yet: stay paused until the window gets focus.
+    let paused = !win.focused
 
     while true {
         let now = Core.mono_us()
 
-        // The network: file every datagram that has arrived, decode the frames they complete.
-        while true {
-            dgram.clear()
-            let got = try { std.sys.Net.recv_upto(sock, mut dgram, 2048)? } catch { std.sys.IoError { .. } => 0 }
-            if got == 0 { break }
-            let Option.Some(o) = open(key, DIR_TO_VIEWER, dgram.view_of(), mut plain) else { continue }
-            if o.kind == T_AUDIO {
-                // seq u32 | frames u16 | channels u8 | codec u8 | capture_us u64 | samples or one Opus packet
-                if sound.stream == 0 || o.len <= AUDIO_HDR || plain[6] != 2u8 { continue }
-                let frames = get_u16(plain, 4)
-                let a_seq = get_u32(plain, 0)
-                let captured = get_u64(plain, 8)
-                let length = frames * 1000000 / 48000
-                // One that was overtaken on the way is left out. (A sender that started anew counts from 1 again.)
-                let step = a_seq.wrapping_sub(sound_seq)
-                if frames == 0 || step == 0u32 || step > 0xffffffc0u32 { continue }
-                let follows = step == 1u32 && near(captured, sound_next, 2000)
-                if plain[7] == AUDIO_PCM {
-                    if o.len != AUDIO_HDR + frames * 4 { continue }
-                    sound.push(plain[AUDIO_HDR..o.len], follows)
-                } else if plain[7] == AUDIO_OPUS && opus != 0 {
-                    // Up to three packets lost on the way (their numbers and the times agree on it):
-                    // the decoder makes up what they held. Any other jump is a pause.
-                    let lost = (step - 1u32).to_u64()
-                    if lost >= 1 && lost <= 3 && near(captured, sound_next + lost * length, 2000) {
-                        for _i in 0..lost {
-                            let made = Opus.decode(opus, .None, 0, mut pcm, frames.to_i32(), 0)
-                            if made > 0 { sound.push(pcm[0..made.to_u64() * 4], true) }
+        // Paused (the window is not focused): keep the socket empty and do nothing else over the
+        // network. The sender stopped its capture on the bye sent when the pause began.
+        if paused {
+            while true {
+                dgram.clear()
+                let got = try { std.sys.Net.recv_upto(sock, mut dgram, 2048)? } catch { std.sys.IoError { .. } => 0 }
+                if got == 0 { break }
+            }
+        } else {
+            // The network: file every datagram that has arrived, decode the frames they complete.
+            while true {
+                dgram.clear()
+                let got = try { std.sys.Net.recv_upto(sock, mut dgram, 2048)? } catch { std.sys.IoError { .. } => 0 }
+                if got == 0 { break }
+                let Option.Some(o) = open(key, DIR_TO_VIEWER, dgram.view_of(), mut plain) else { continue }
+                if o.kind == T_AUDIO {
+                    // seq u32 | frames u16 | channels u8 | codec u8 | capture_us u64 | samples or one Opus packet
+                    if sound.stream == 0 || o.len <= AUDIO_HDR || plain[6] != 2u8 { continue }
+                    let frames = get_u16(plain, 4)
+                    let a_seq = get_u32(plain, 0)
+                    let captured = get_u64(plain, 8)
+                    let length = frames * 1000000 / 48000
+                    // One that was overtaken on the way is left out. (A sender that started anew counts from 1 again.)
+                    let step = a_seq.wrapping_sub(sound_seq)
+                    if frames == 0 || step == 0u32 || step > 0xffffffc0u32 { continue }
+                    let follows = step == 1u32 && near(captured, sound_next, 2000)
+                    if plain[7] == AUDIO_PCM {
+                        if o.len != AUDIO_HDR + frames * 4 { continue }
+                        sound.push(plain[AUDIO_HDR..o.len], follows)
+                    } else if plain[7] == AUDIO_OPUS && opus != 0 {
+                        // Up to three packets lost on the way (their numbers and the times agree on it):
+                        // the decoder makes up what they held. Any other jump is a pause.
+                        let lost = (step - 1u32).to_u64()
+                        if lost >= 1 && lost <= 3 && near(captured, sound_next + lost * length, 2000) {
+                            for _i in 0..lost {
+                                let made = Opus.decode(opus, .None, 0, mut pcm, frames.to_i32(), 0)
+                                if made > 0 { sound.push(pcm[0..made.to_u64() * 4], true) }
+                            }
+                            st_sound_lost = st_sound_lost + lost
+                            follows = true
+                        } else if !follows {
+                            let _ = Opus.decoder_init(opus, 48000, 2)
                         }
-                        st_sound_lost = st_sound_lost + lost
-                        follows = true
-                    } else if !follows {
-                        let _ = Opus.decoder_init(opus, 48000, 2)
+                        let got = Opus.decode(opus, .Some(plain[AUDIO_HDR..o.len]), (o.len - AUDIO_HDR).to_i32(), mut pcm, OPUS_MAX_FRAMES.to_i32(), 0)
+                        if got <= 0 { continue }
+                        sound.push(pcm[0..got.to_u64() * 4], follows)
+                    } else {
+                        continue
                     }
-                    let got = Opus.decode(opus, .Some(plain[AUDIO_HDR..o.len]), (o.len - AUDIO_HDR).to_i32(), mut pcm, OPUS_MAX_FRAMES.to_i32(), 0)
-                    if got <= 0 { continue }
-                    sound.push(pcm[0..got.to_u64() * 4], follows)
-                } else {
+                    sound_seq = a_seq
+                    sound_next = captured + length
+                    st_sound = st_sound + 1
+                    let wall = Core.now_us()
+                    if wall > captured { st_sound_age = st_sound_age + (wall - captured) }
                     continue
                 }
-                sound_seq = a_seq
-                sound_next = captured + length
-                st_sound = st_sound + 1
-                let wall = Core.now_us()
-                if wall > captured { st_sound_age = st_sound_age + (wall - captured) }
-                continue
-            }
-            let len = rx.take(o, plain)
-            if len == 0 { continue }
-            let t0 = Core.mono_us()
-            match dec.decode(rx.frame[0..len]) {
-                .Failed => { rx.need_key = true }
-                .More => {}
-                .Shown(pic) => {
-                    // A picture that was still waiting is skipped: only the newest goes on screen.
-                    if pending.frame != 0 { drop_picture(pending) }
-                    pending = pic
-                    pending_capture = rx.cur_capture
-                    st_frames = st_frames + 1
-                    st_dec = st_dec + (Core.mono_us() - t0)
-                    let wall = Core.now_us()
-                    if wall > rx.cur_capture { st_age = st_age + (wall - rx.cur_capture) }
+                let len = rx.take(o, plain)
+                if len == 0 { continue }
+                let t0 = Core.mono_us()
+                match dec.decode(rx.frame[0..len]) {
+                    .Failed => { rx.need_key = true }
+                    .More => {}
+                    .Shown(pic) => {
+                        // A picture that was still waiting is skipped: only the newest goes on screen.
+                        if pending.frame != 0 { drop_picture(pending) }
+                        pending = pic
+                        pending_capture = rx.cur_capture
+                        st_frames = st_frames + 1
+                        st_dec = st_dec + (Core.mono_us() - t0)
+                        let wall = Core.now_us()
+                        if wall > rx.cur_capture { st_age = st_age + (wall - rx.cur_capture) }
+                    }
                 }
             }
-        }
-        if rx.ask_key {
-            if now - last_idr > 100000 {
-                let n = sealer.seal(T_IDR, empty, mut out)
-                send(sock, out[0..n])
-                last_idr = now
+            if rx.ask_key {
+                if now - last_idr > 100000 {
+                    let n = sealer.seal(T_IDR, empty, mut out)
+                    send(sock, out[0..n])
+                    last_idr = now
+                }
+                rx.ask_key = false
             }
-            rx.ask_key = false
-        }
-        if pending.frame != 0 {
-            st_pres = st_pres + win.present(pending)
-            st_shown = st_shown + 1
-            let wall = Core.now_us()
-            if wall > pending_capture { st_shown_age = st_shown_age + (wall - pending_capture) }
-            pending = Picture { frame: 0, width: 0, height: 0, format: 0 }
+            if pending.frame != 0 {
+                st_pres = st_pres + win.present(pending)
+                st_shown = st_shown + 1
+                let wall = Core.now_us()
+                if wall > pending_capture { st_shown_age = st_shown_age + (wall - pending_capture) }
+                pending = Picture { frame: 0, width: 0, height: 0, format: 0 }
+            }
         }
 
         // The window: keyboard and mouse go out at once, and again twice in case a datagram is lost.
         let quit = win.pump()
         let fresh = win.queue.len() / EVENT
-        if fresh > 0 {
+        if !paused && fresh > 0 {
             let at: u64 = 0
             while at < fresh {
                 let n = std.num.min(fresh - at, INPUT_WINDOW)
@@ -284,7 +312,7 @@ priv fn stream(args: Vec<str>, key: Vec<u8>, host: std.sys.SocketAddr) -> u8
             win.queue.clear()
             repeats = 2
             last_input = now
-        } else if repeats > 0 && now - last_input >= 8000 {
+        } else if !paused && repeats > 0 && now - last_input >= 8000 {
             let count = recent.len() / EVENT
             msg.put_u32_le(0, seq + 1u32 - count.to_u32())
             msg[4] = count.to_u8()
@@ -295,17 +323,57 @@ priv fn stream(args: Vec<str>, key: Vec<u8>, host: std.sys.SocketAddr) -> u8
             last_input = now
         }
         if quit {
-            let n = sealer.seal(T_BYE, empty, mut out)
-            send(sock, out[0..n])
+            if !paused {
+                let n = sealer.seal(T_BYE, empty, mut out)
+                send(sock, out[0..n])
+            }
             break
         }
-        if now - last_hello > 500000 {
+        // Focus lost: the release-all input went out above, then bye stops the sender's capture and sound.
+        if !win.focused && !paused {
+            if pending.frame != 0 {
+                drop_picture(pending)
+                pending = Picture { frame: 0, width: 0, height: 0, format: 0 }
+            }
+            let n = sealer.seal(T_BYE, empty, mut out)
+            send(sock, out[0..n])
+            rx.reset()
+            sound.reset()
+            recent.clear()
+            repeats = 0
+            paused = true
+        } else if win.focused && paused {
+            // Focus back: start a fresh input window (the sender forgets its input history on a new
+            // hello) and reconnect. The sender starts capture and the viewer asks for a keyframe.
+            rx.reset()
+            sound.reset()
+            recent.clear()
+            win.queue.clear()
+            repeats = 0
+            last_hello = 0
+            last_input = 0
+            last_idr = 0
+            sound_seq = 0u32
+            sound_next = 0
+            st_frames = 0
+            st_shown = 0
+            st_age = 0
+            st_dec = 0
+            st_pres = 0
+            st_shown_age = 0
+            st_sound = 0
+            st_sound_age = 0
+            st_sound_lost = 0
+            st_at = now
+            paused = false
+        }
+        if !paused && now - last_hello > 500000 {
             hello.put_u64_le(8, Core.now_us())
             let n = sealer.seal(T_HELLO, hello, mut out)
             send(sock, out[0..n])
             last_hello = now
         }
-        if show_stats && now - st_at > 2000000 {
+        if show_stats && !paused && now - st_at > 2000000 {
             if st_frames > 0 && st_shown > 0 {
                 std.sys.Stdio.eprintln("view: ${tenths(st_frames * 5)} fps decoded, ${tenths(st_shown * 5)} fps shown, lost ${rx.lost}, display->decoded ${ms(st_age / st_frames)} ms, display->shown ${ms(st_shown_age / st_shown)} ms (clock offset included), decode ${ms(st_dec / st_frames)} ms, present ${ms(st_pres / st_shown)} ms")
             }
@@ -331,7 +399,8 @@ priv fn stream(args: Vec<str>, key: Vec<u8>, host: std.sys.SocketAddr) -> u8
 
         // Sleep until the socket or the window has something, or a timer is due.
         let wait_us = std.num.min(left(500000, now - last_hello), 100000)
-        if repeats > 0 { wait_us = std.num.min(wait_us, left(8000, now - last_input)) }
+        if paused { wait_us = 500000 }
+        if !paused && repeats > 0 { wait_us = std.num.min(wait_us, left(8000, now - last_input)) }
         events.clear()
         let _ = try { std.sys.Poll.wait(mut poller, mut events, .Some(wait_us * 1000))? } catch { std.sys.IoError { .. } => 0 }
     }

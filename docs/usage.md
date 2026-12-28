@@ -58,6 +58,8 @@ Each number is the position of the choice in its row of the settings page, count
 
 Super arrives as Command and Alt as Option. The pointer is sent as a position inside the picture, so it lands where you point whatever the two resolutions are. When the window loses focus, every key and button that was held is released on the Mac.
 
+The stream pauses while the window has no keyboard focus (another window is active, another workspace is shown, or the window is minimized): the viewer sends its input release and then bye, and stops sending hello and input; the sender stops capturing and sending video and sound. When the window gets focus again, the viewer reconnects and the sender starts capture again; the first picture after resuming waits for the new capture and a keyframe. Leaving a paused stream ends it without further datagrams. Because the sender's capture and tap stop while paused, Host speakers set to Muted returns the Mac's own sound during the pause and mutes it again when the stream resumes.
+
 If the chosen Mac does not answer, the window stays black. `Ctrl+Alt+Shift+Q` goes back.
 
 ## The stream window by itself

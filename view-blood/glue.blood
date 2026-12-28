@@ -19,6 +19,7 @@ pub extern service Sdl {
     fn gl_swap_window(win: u64) -> u8 = "SDL_GL_SwapWindow"
     fn get_window_size(win: u64, mut w: i32, mut h: i32) -> u8 = "SDL_GetWindowSize"
     fn get_window_size_in_pixels(win: u64, mut w: i32, mut h: i32) -> u8 = "SDL_GetWindowSizeInPixels"
+    fn get_window_flags(win: u64) -> u64 = "SDL_GetWindowFlags"
     fn set_window_fullscreen(win: u64, on: u8) -> u8 = "SDL_SetWindowFullscreen"
     fn set_window_keyboard_grab(win: u64, on: u8) -> u8 = "SDL_SetWindowKeyboardGrab"
     fn pump_events() = "SDL_PumpEvents"
@@ -238,6 +239,8 @@ pub struct Window {
     dst_w: f32 = 1.0
     dst_h: f32 = 1.0
     fullscreen: bool = false
+    /// False while the window has no keyboard focus: the viewer pauses the stream then.
+    focused: bool = false
     grab: bool = false
     swallow: i32 = -1
     wheel_x: f32 = 0.0
@@ -315,6 +318,7 @@ pub fn Window.open(width: i32, height: i32, title: str, fullscreen: bool, hidpi:
     let w = Window {
         win, tex, mode_uniform: Gl.get_uniform_location(program, c"mode"), image_target,
         queue: Vec.with_capacity<u8>(768), quad, ev: Vec.filled<u8>(128, 0u8), attribs: Vec.filled<i64>(17, 0),
+        focused: (Sdl.get_window_flags(win) & SDL_WINDOW_INPUT_FOCUS.to_u64()) != 0u64,
         wl_fd: if display != 0 { Wl.display_get_fd(display) } else { -1 }
     }
     if fullscreen {
@@ -374,7 +378,10 @@ priv fn handle(mut w: Window) -> bool needs { Sdl } {
         return true
     }
     if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
+        w.focused = false
         push(mut w, IN_RELEASE_ALL, 0u8, 0, 0, 0)
+    } else if kind == SDL_EVENT_WINDOW_FOCUS_GAINED {
+        w.focused = true
     } else if kind == SDL_EVENT_WINDOW_RESIZED || kind == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED {
         w.layout()
     } else if kind == SDL_EVENT_KEY_DOWN {

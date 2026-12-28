@@ -62,7 +62,7 @@ tools/build-ui-blood.sh
 ./ui-blood/bin/bloodmoon
 ```
 
-Add the Mac by its address in the launcher and click it. In the stream window, `Ctrl+Alt+Shift+Q` ends the stream, `Ctrl+Alt+Shift+X` switches fullscreen, and `Ctrl+Alt+Shift+G` grabs the keyboard so that Super reaches the Mac as Command. More in [docs/usage.md](docs/usage.md).
+Add the Mac by its address in the launcher and click it. In the stream window, `Ctrl+Alt+Shift+Q` ends the stream, `Ctrl+Alt+Shift+X` switches fullscreen, and `Ctrl+Alt+Shift+G` grabs the keyboard so that Super reaches the Mac as Command. When the window loses focus (another window, another workspace, minimized), the stream pauses and the Mac stops capturing and sending until focus comes back. More in [docs/usage.md](docs/usage.md).
 
 ## Documentation
 
