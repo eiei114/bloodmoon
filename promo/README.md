@@ -1,15 +1,60 @@
-# The introduction film
+# The film
 
-A 21 second film that introduces bloodmoon, 1920x1080 at 60 fps, without sound. It is a [Bloodshot](https://github.com/anomalyco/bloodshot) project: [build.py](build.py) writes the project file and Bloodshot renders it.
+A 24 second film that introduces bloodmoon: 1920x1080 at 60 fps, with sound. Everything in it is made with [Bloodshot](https://github.com/anomalyco/bloodshot), the film tool written in Blood.
 
 ```sh
-python3 promo/build.py                # writes promo/out/bloodmoon.json and the pictures it uses
-cd /path/to/bloodshot                 # a checkout of anomalyco/bloodshot, after ./scripts/bloodshot setup
-./scripts/bloodshot project render /path/to/bloodmoon/promo/out/bloodmoon.json -o /path/to/bloodmoon/promo/out/bloodmoon.mp4
+BLOODSHOT=/path/to/bloodshot promo/render.sh     # writes promo/out/bloodmoon.mp4
 ```
 
-The film has five scenes: the moon and the name, what bloodmoon is, the memory it uses beside Moonlight, Rust against Blood, and where to find it. The numbers are the ones in [docs/measurements.md](../docs/measurements.md).
+`BLOODSHOT` is a checkout of anomalyco/bloodshot after `./scripts/bloodshot setup`, on a Mac with Apple silicon. The script also needs curl, ffmpeg and python3. The first run takes about four minutes, most of it the moon.
 
-The second scene shows two screenshots of the launcher. With footage of a stream (H.264 in MP4 or MOV, about 3:2), `python3 promo/build.py --footage FILE` puts the footage in their place.
+## What it is made of
 
-The standalone `bloodshot` command (from Homebrew) checks a project (`bloodshot project validate`) but does not render one; rendering needs the checkout.
+| Part | File | What it does |
+|---|---|---|
+| The moon | [film/bm_moon.blood](film/bm_moon.blood) | A Bloodshot film in Blood: a path-traced moon in eclipse, turning for ten seconds. Its colour and its craters are NASA's maps. |
+| The sound | [film/bm_score.blood](film/bm_score.blood) | A Bloodshot film in Blood with a black picture: 24 seconds at 120 beats a minute, all synthesized. No recordings, no voice. |
+| The cut | [build.py](build.py) | Writes the Bloodshot project: the type, the numbers, where the moon and the sound go. |
+| The craters | [normal_map.py](normal_map.py) | Turns NASA's height map into the normal map the moon is shaded with. |
+| All of it | [render.sh](render.sh) | Fetches what is needed, runs the four parts above and renders the film. |
+
+The picture is cut to the sound. A beat is half a second, 30 frames, and every card and every number comes in on one. [bm_score.blood](film/bm_score.blood) and [build.py](build.py) carry the same times; change them together.
+
+## The scenes
+
+| Time | Picture | Sound |
+|---|---|---|
+| 0.0 s | `$ bloodmoon` is typed | Ten keys |
+| 1.5 s | "I rebuilt Moonlight in Blood." and the moon | A low hit |
+| 4.0 s | "Control a Mac from Linux." | The pulse starts |
+| 7.0 s | "Smaller." on red | A hit, alone |
+| 8.0 s | Memory while streaming: 106 MB, then 45 MB | A thump, then a chime |
+| 11.0 s | Memory while idle: 91 MB, then 35 MB | A thump, then a chime |
+| 13.5 s | Nothing | Nothing |
+| 14.0 s | "No faster. Just smaller." | A hit and a held note |
+| 17.0 s | The three programs and their sizes | A tick for each |
+| 21.0 s | The name and the address | The last hit, ringing out |
+
+In the two scenes about memory the moon's area is the number on the screen. The numbers are the ones in [docs/measurements.md](../docs/measurements.md); `python3 promo/build.py --check` prints them.
+
+## What is fetched
+
+- [Instrument Serif](https://github.com/Instrument/instrument-serif) from Google Fonts, under the SIL Open Font License.
+- The colour and height maps of the moon from [NASA's CGI Moon Kit](https://svs.gsfc.nasa.gov/4720/) (NASA's Scientific Visualization Studio; LROC and LOLA data), which is free to use.
+
+Neither is kept in this repository. `promo/out/` is not tracked.
+
+## The earlier film
+
+[build_ja.py](build_ja.py) writes the first introduction: Japanese, 21 seconds, no sound, no 3D. It takes `--footage FILE` to show footage of a stream in its second scene.
+
+```sh
+python3 promo/build_ja.py
+cd /path/to/bloodshot
+./scripts/bloodshot project render /path/to/bloodmoon/promo/out/bloodmoon-ja.json -o /path/to/bloodmoon/promo/out/bloodmoon-ja.mp4
+```
+
+## Notes
+
+- The standalone `bloodshot` command from Homebrew checks a project (`bloodshot project validate`) but does not render one; rendering needs the checkout.
+- The sound was written without being heard by its author and was checked by measurement and by a second listener. Listen before you publish a change to it.

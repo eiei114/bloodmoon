@@ -1,0 +1,100 @@
+/// Blood Moon. The eclipsed moon turns while the edge of the shadow creeps over it: the 3D plate of
+/// the bloodmoon film. Reads target/bm-assets/moon-albedo.png and moon-normal.png (promo/render.sh makes them).
+namespace bloodshot.bm_moon
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+priv const SECONDS: u64 = 10
+priv const SPIN_DEG_S: f32 = 2.4
+priv const START_DEG: f32 = 80.0
+
+@derive(Copy)
+pub struct Sky {
+    priv ball: bloodshot.MeshId
+    priv card: bloodshot.MeshId
+    priv albedo: bloodshot.Map3D
+    priv relief: bloodshot.Map3D
+}
+
+priv fn camera(t: f32) -> bloodshot.Camera3D {
+    // A long lens that closes in a little, all through the plate.
+    let d = 8.3 - 0.035 * t
+    bloodshot.Camera3D.photograph(v(0.0, 0.0, d), v(0.0, 0.0, 0.0), d - 1.0, 0.24, 0.85, 16.0)
+}
+
+priv fn expose(sky: Sky, mut s: bloodshot.Scene3D, t: f32, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 24u32, bounces: 2u32, sample_key: .Some(2026u64)
+        exposure: 1.0
+    })
+    let rad = std.f32.PI / 180.0
+    let pose = bloodshot.Transform3D {}.yaw((START_DEG + SPIN_DEG_S * t) * rad).pitch(-0.10)
+    s.instance(sky.ball, pose, bloodshot.Material3D {
+        albedo: v(1.0, 0.80, 0.74), roughness: 0.96, base_ior: 1.3
+        albedo_map: sky.albedo, normal_map: sky.relief, normal_strength: 1.0
+    })
+    // The sunlit side: copper light bent through the Earth's air. It swings toward the camera, so the shadow retreats.
+    let az = (-66.0 + 1.6 * t) * rad
+    let toward = v(std.f32.sin(az), 0.30, std.f32.cos(az)).unit()
+    s.directional(sky.card, toward.mul(-1.0), 9.0, v(6.2, 1.05, 0.26))
+    // Inside the shadow the moon is never black: a deep red from the other side.
+    s.directional(sky.card, v(-0.75, -0.10, -0.65).unit(), 30.0, v(0.20, 0.011, 0.006))
+}
+
+impl bloodshot.Painter for Sky {
+    fn draw(r: Sky, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("sky", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            expose(r, mut stage.scene3d, t, camera(t), camera(t + stage.shutter_s))
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                bloom_threshold: 0.9, bloom_intensity: 0.10, bloom_radius_px: 30.0, star_intensity: 0.0
+                halation_intensity: 0.12
+            })
+        }
+    }
+}
+
+priv fn map(mut g: bloodshot.Geometry3D, path: str) -> bloodshot.Map3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail bloodshot.Error { kind: bloodshot.ErrorKind.Io, detail: "cannot read $path" }
+    }
+    g.encoded_image(bytes.view_of())?
+}
+
+priv fn build_scene(dir: str) -> bloodshot.Scene<Sky> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let albedo = map(mut g, "$dir/moon-albedo.png")?
+    let relief = map(mut g, "$dir/moon-normal.png")?
+    let sky = Sky { ball: g.add(bloodshot.Mesh3D.sphere(1.0, 5)), card: g.add(bloodshot.Mesh3D.panel()), albedo, relief }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Shadow")
+    seq.seek(bloodshot.ms(SECONDS * 500))
+    let _ = seq.beat("Turn")
+    seq.seek(bloodshot.ms(SECONDS * 1000))
+    bloodshot.Scene<Sky> {
+        title: "Blood Moon", duration_ns: bloodshot.ms(SECONDS * 1000), rig: move sky, geometry: move g
+        spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(build_scene("target/bm-assets")?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Blood Moon: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}
