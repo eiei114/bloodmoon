@@ -44,7 +44,11 @@ $(OUT)/libbmcore.a: $(OUT)/bm_common.o $(OUT)/monocypher.o $(OUT)/bm_monitor.o
 capdump: $(OUT)/libbmshim.a tools/capdump.c
 	$(CC) $(CFLAGS) tools/capdump.c $(OUT)/libbmshim.a $(FRAMEWORKS) -o $(OUT)/capdump
 
+# A window-less check that input reaches a sender: build/probe HOST move X Y
+probe: $(OUT)/libbmcore.a tools/probe.c
+	$(CC) $(CFLAGS) tools/probe.c $(OUT)/libbmcore.a -o $(OUT)/probe
+
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all capdump clean
+.PHONY: all capdump probe clean
