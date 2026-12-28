@@ -25,15 +25,15 @@ The picture is cut to the sound. A beat is half a second, 30 frames, and every c
 | Time | Picture | Sound |
 |---|---|---|
 | 0.0 s | `$ bloodmoon` is typed | Ten keys |
-| 1.5 s | "I rebuilt Moonlight in Blood." and the moon | A low hit |
-| 4.0 s | "Control a Mac from Linux." | The pulse starts |
+| 1.5 s | "I rebuilt Moonlight in Blood." and the moon; below it, "A low-latency remote desktop." | A low hit |
+| 4.0 s | "A remote desktop that keeps up." Control a Mac from Linux at 60 fps | The pulse starts |
 | 7.0 s | "Smaller." on red | A hit, alone |
 | 8.0 s | Memory while streaming: 106 MB, then 45 MB | A thump, then a chime |
 | 11.0 s | Memory while idle: 91 MB, then 35 MB | A thump, then a chime |
 | 13.5 s | Nothing | Nothing |
 | 14.0 s | "No faster. Just smaller." | A hit and a held note |
 | 17.0 s | The three programs and their sizes | A tick for each |
-| 21.0 s | The name and the address | The last hit, ringing out |
+| 21.0 s | The name, what it is in one line, and the address | The last hit, ringing out |
 
 In the two scenes about memory the moon's area is the number on the screen. The numbers are the ones in [docs/measurements.md](../docs/measurements.md); `python3 promo/build.py --check` prints them.
 

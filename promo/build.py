@@ -134,14 +134,14 @@ def build():
     line("I rebuilt", 220, a, b, 110, 90, INK, SERIF)
     line("Moonlight", 220, a + 4, b, 110, 300, INK, SERIF)
     line("in Blood.", 220, a + 8, b, 110, 510, RED, ITALIC)
-    line("And Sunshine, the sender, too.", 44, a + 2 * BEAT, b, 118, 830, MUTED)
+    line("A low-latency remote desktop.", 50, a + 2 * BEAT, b, 118, 826, INK)
 
-    # 4.0 s. What it does.
-    line("Control a Mac", 164, b, c, 110, 190, INK, SERIF)
-    line("from Linux.", 164, b + 4, c, 110, 350, RED, ITALIC)
-    line("Video, Opus audio,", 50, b + 2 * BEAT, c, 118, 620, INK)
-    line("keyboard and mouse.", 50, b + 2 * BEAT + 4, c, 118, 690, INK)
-    line("On the LAN or over Tailscale.", 40, b + 4 * BEAT, c, 118, 800, MUTED)
+    # 4.0 s. What it is, in plain words, for someone who has never heard of Moonlight.
+    line("A remote desktop", 142, b, c, 110, 170, INK, SERIF)
+    line("that keeps up.", 142, b + 4, c, 110, 310, RED, ITALIC)
+    line("Control a Mac from Linux at 60 fps.", 50, b + 2 * BEAT, c, 118, 580, INK)
+    line("Video, sound, keyboard and mouse.", 50, b + 2 * BEAT + 4, c, 118, 650, INK)
+    line("On the LAN or over Tailscale.", 40, b + 4 * BEAT, c, 118, 770, MUTED)
 
     # 7.0 s. One word on red, for a second.
     d = frame(8)
@@ -198,7 +198,7 @@ def build():
     moon(k, total, 960, 270, 380, 420, t)
     hold = dict(leave=0)
     add(text("bloodmoon", 190, INK, weight="bold", align="center", tracking_em=-0.03), k, total, [0, 470, W, 250], transform=enter(k, total, dy=0, **hold))
-    line("A Moonlight written in Blood", 56, k + BEAT, total, 0, 730, INK, align="center", **hold)
+    line("A low-latency remote desktop, written in Blood", 56, k + BEAT, total, 0, 730, INK, align="center", **hold)
     line("github.com/eiei114/bloodmoon", 50, k + 2 * BEAT, total, 0, 812, MUTED, align="center", **hold)
     line("MIT license. Film and sound made with Bloodshot.", 30, k + 3 * BEAT, total, 0, 980, MUTED, "mono", align="center", **hold)
 
