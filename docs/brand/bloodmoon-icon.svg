@@ -2,12 +2,26 @@
 <title>bloodmoon</title>
 <defs>
 <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#191919"/><stop offset="1" stop-color="#0a0a0a"/></linearGradient>
-<radialGradient id="glow" cx="512" cy="512" r="430" gradientUnits="userSpaceOnUse"><stop offset="0.66" stop-color="#dc1f3a" stop-opacity="0.26"/><stop offset="1" stop-color="#dc1f3a" stop-opacity="0"/></radialGradient>
-<radialGradient id="moon" cx="400" cy="380" r="520" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#f43f58"/><stop offset="0.55" stop-color="#dc1f3a"/><stop offset="1" stop-color="#b3152d"/></radialGradient>
+<radialGradient id="glow" cx="512" cy="512" r="440" gradientUnits="userSpaceOnUse"><stop offset="0.64" stop-color="#dc1f3a" stop-opacity="0.30"/><stop offset="1" stop-color="#dc1f3a" stop-opacity="0"/></radialGradient>
+<radialGradient id="moon" cx="400" cy="380" r="560" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ff6b5e"/><stop offset="0.38" stop-color="#e8283f"/><stop offset="0.75" stop-color="#b8152e"/><stop offset="1" stop-color="#7d0d20"/></radialGradient>
+<radialGradient id="shade" cx="930" cy="640" r="560" gradientUnits="userSpaceOnUse"><stop offset="0.25" stop-color="#000" stop-opacity="0.62"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+<clipPath id="disc"><circle cx="512" cy="512" r="300"/></clipPath>
 </defs>
 <rect width="1024" height="1024" rx="224" fill="url(#bg)"/>
-<circle cx="512" cy="512" r="430" fill="url(#glow)"/>
+<circle cx="512" cy="512" r="440" fill="url(#glow)"/>
 <circle cx="512" cy="512" r="300" fill="url(#moon)"/>
-<path d="M 512 212 A 300 300 0 0 1 512 812 A 168 300 0 0 0 512 212 Z" fill="#000" fill-opacity="0.24"/>
-<path d="M 496.19 334.3 Q 512 304.2 527.81 334.3 L 628.85 526.6 A 132 132 0 1 1 395.15 526.6 Z" fill="#0e0e0e"/>
+<g clip-path="url(#disc)">
+<circle cx="566" cy="452" r="60" fill="#7d0d20" fill-opacity="0.5"/><path d="M 522.8 493.4 A 60 60 0 0 0 607.4 408.8 A 67.2 67.2 0 0 1 522.8 493.4 Z" fill="#ff8a7a" fill-opacity="0.22"/>
+<circle cx="452" cy="606" r="70" fill="#7d0d20" fill-opacity="0.5"/><path d="M 401.6 654.3 A 70 70 0 0 0 500.3 555.6 A 78.4 78.4 0 0 1 401.6 654.3 Z" fill="#ff8a7a" fill-opacity="0.22"/>
+<circle cx="612" cy="604" r="36" fill="#7d0d20" fill-opacity="0.5"/><path d="M 586.08 628.84 A 36 36 0 0 0 636.84 578.08 A 40.32 40.32 0 0 1 586.08 628.84 Z" fill="#ff8a7a" fill-opacity="0.22"/>
+<circle cx="536" cy="322" r="28" fill="#7d0d20" fill-opacity="0.5"/><path d="M 515.84 341.32 A 28 28 0 0 0 555.32 301.84 A 31.36 31.36 0 0 1 515.84 341.32 Z" fill="#ff8a7a" fill-opacity="0.22"/>
+<circle cx="352" cy="520" r="22" fill="#7d0d20" fill-opacity="0.5"/><path d="M 336.16 535.18 A 22 22 0 0 0 367.18 504.16 A 24.64 24.64 0 0 1 336.16 535.18 Z" fill="#ff8a7a" fill-opacity="0.22"/>
+<circle cx="650" cy="372" r="20" fill="#7d0d20" fill-opacity="0.5"/><path d="M 635.6 385.8 A 20 20 0 0 0 663.8 357.6 A 22.4 22.4 0 0 1 635.6 385.8 Z" fill="#ff8a7a" fill-opacity="0.22"/>
+<circle cx="548" cy="712" r="30" fill="#7d0d20" fill-opacity="0.5"/><path d="M 526.4 732.7 A 30 30 0 0 0 568.7 690.4 A 33.6 33.6 0 0 1 526.4 732.7 Z" fill="#ff8a7a" fill-opacity="0.22"/>
+<circle cx="690" cy="520" r="16" fill="#7d0d20" fill-opacity="0.5"/><path d="M 678.48 531.04 A 16 16 0 0 0 701.04 508.48 A 17.92 17.92 0 0 1 678.48 531.04 Z" fill="#ff8a7a" fill-opacity="0.22"/>
+<circle cx="500" cy="508" r="14" fill="#7d0d20" fill-opacity="0.5"/><path d="M 489.92 517.66 A 14 14 0 0 0 509.66 497.92 A 15.68 15.68 0 0 1 489.92 517.66 Z" fill="#ff8a7a" fill-opacity="0.22"/>
+<path d="M 409.52 318.35 Q 420 299 430.48 318.35 L 481.55 412.67 A 70 70 0 1 1 358.45 412.67 Z" fill="#5c0918" fill-opacity="0.74"/>
+<rect x="212" y="212" width="600" height="600" fill="url(#shade)"/>
+<path d="M 512 212 A 300 300 0 0 0 512 812 A 276 300 0 0 1 512 212 Z" fill="#ffd9c7" fill-opacity="0.55"/>
+</g>
 </svg>
