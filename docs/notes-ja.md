@@ -43,7 +43,7 @@ Mac の画面を Linux（Omarchy）へ映して操作する、自作の送受信
 
 鍵は両方のマシンの `~/.config/sakusaku/key`（16 進 64 文字、権限 600）に同じものを置く。
 
-Mac（Blood 0.0.23 と、Homebrew の `opus` が要る）:
+Mac（Blood 0.0.30 と、Homebrew の `opus` が要る）:
 
     make
     tools/install-mac-service.sh   # Blood 版の送信側をビルドして、ログイン時に起動する常駐として入れる（下の「常駐と音声」）
@@ -64,7 +64,7 @@ Linux（SDL3、FFmpeg、libopus が要る）:
 
 ### Blood のランチャーをビルドする準備
 
-- Blood 0.0.23 と、同じタグの Blood のチェックアウト（`~/.local/share/sakusaku/blood-src`）。pkg/ui は Linux ではワークスペースの外からビルドできないため、`tools/build-ui-blood.sh` がソースをその `apps/skui` にコピーしてビルドする。
+- Blood 0.0.30 と、同じタグの Blood のチェックアウト（`~/.local/share/sakusaku/blood-src`）。pkg/ui は Linux ではワークスペースの外からビルドできないため、`tools/build-ui-blood.sh` がソースをその `apps/skui` にコピーしてビルドする。
 - Linux は clang 19 以降と、`~/.local/wgpu-native` に展開した wgpu-native v29、それを指す `BLOOD_CC` ラッパー（pkg/ui の README の `wgpu-cc`）。
 
 ## 実測（2026-12-27、Omarchy、Wi-Fi の同一 LAN）

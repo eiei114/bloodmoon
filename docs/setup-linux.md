@@ -14,15 +14,15 @@ Tested on one setup: Arch Linux (Omarchy) with Hyprland, an Intel GPU with VAAPI
   ```
 
   (`intel-media-driver` is the VAAPI driver for Intel; use the one for your GPU. clang must be 19 or later.)
-- [Blood](https://github.com/anomalyco/blood) 0.0.23. The build scripts call it through [mise](https://mise.jdx.dev) as `mise x github:anomalyco/blood@0.0.23 -- blood`; set `BLOOD` to another command to use your own install. The repository's `mise.toml` pins the same version, so `mise install` fetches it.
+- [Blood](https://github.com/anomalyco/blood) 0.0.30. The build scripts call it through [mise](https://mise.jdx.dev) as `mise x github:anomalyco/blood@0.0.30 -- blood`; set `BLOOD` to another command to use your own install. The repository's `mise.toml` pins the same version, so `mise install` fetches it.
 - For the launcher only, because Blood's `pkg/ui` builds on Linux only inside the Blood workspace:
   - a checkout of Blood at the same tag:
 
     ```sh
-    git clone --branch v0.0.23 https://github.com/anomalyco/blood ~/.local/share/bloodmoon/blood-src
+    git clone --branch v0.0.30 https://github.com/anomalyco/blood ~/.local/share/bloodmoon/blood-src
     ```
 
-    (or anywhere, with `BLOOD_SRC` pointing to it)
+    (or anywhere, with `BLOOD_SRC` pointing to it). A checkout of an older tag does not build the launcher; move it with `git fetch --depth 1 origin tag v0.0.30 && git checkout v0.0.30`.
   - [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29 unpacked to `~/.local/wgpu-native` (so that `include/` and `lib/` are in it), or anywhere with `WGPU_NATIVE` pointing to it.
 - The key, the same file as on the Mac: `~/.config/bloodmoon/key`, 64 hex characters, mode 600.
 

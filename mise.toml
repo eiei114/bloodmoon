@@ -1,5 +1,5 @@
 [tools]
-"github:anomalyco/blood" = "0.0.23"
+"github:anomalyco/blood" = "0.0.30"
 
 [tasks.build]
 description = "Build bloodmoon for this operating system"

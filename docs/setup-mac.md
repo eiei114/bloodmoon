@@ -6,7 +6,7 @@ The Mac runs `bloodmoon-send`: it waits on UDP port 47810, and while a viewer is
 
 - An Apple-silicon Mac with macOS 14.2 or later (the sound comes from a Core Audio tap, which arrived in 14.2). Built and used on macOS 26.
 - The Xcode Command Line Tools (`xcode-select --install`).
-- [Blood](https://github.com/anomalyco/blood) 0.0.23. The build scripts call it through [mise](https://mise.jdx.dev) as `mise x github:anomalyco/blood@0.0.23 -- blood`; set `BLOOD` to another command to use your own install. The repository's `mise.toml` pins the same version, so `mise install` fetches it.
+- [Blood](https://github.com/anomalyco/blood) 0.0.30. The build scripts call it through [mise](https://mise.jdx.dev) as `mise x github:anomalyco/blood@0.0.30 -- blood`; set `BLOOD` to another command to use your own install. The repository's `mise.toml` pins the same version, so `mise install` fetches it.
 - Opus as a static library: `brew install opus` (or set `BLOODMOON_OPUS_LIB` to a directory that holds `libopus.a`). It is linked into the sender, so nothing has to be installed where the sender runs.
 - The key, the same file as on the Linux machine: `~/.config/bloodmoon/key`, 64 hex characters, mode 600.
 

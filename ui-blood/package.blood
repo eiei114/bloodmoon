@@ -3,10 +3,10 @@
 /// apps/ folder to build (tools/build-ui-blood.sh), because `ui` on Linux only builds inside the workspace.
 Package {
     name: "bmui"
-    toolchain: "0.0.23"
+    toolchain: "0.0.30"
     src: "."
     entry: "bmui.main"
-    deps: [Dep { name: "ui", allow_ffi: true }]
+    deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "ui.tokens" }]
     caps: [.Fs, .Env, .Stdio, .Process]
     ffi: Ffi {
         symbols: ["bm_*"]

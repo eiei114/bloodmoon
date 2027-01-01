@@ -5,8 +5,8 @@
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BLOOD_SRC=${BLOOD_SRC:-$HOME/.local/share/bloodmoon/blood-src}
-BLOOD=${BLOOD:-mise x github:anomalyco/blood@0.0.23 -- blood}
-[ -d "$BLOOD_SRC/pkg/ui" ] || { echo "no Blood checkout at $BLOOD_SRC (git clone --branch v0.0.23 https://github.com/anomalyco/blood)"; exit 1; }
+BLOOD=${BLOOD:-mise x github:anomalyco/blood@0.0.30 -- blood}
+[ -d "$BLOOD_SRC/pkg/ui" ] || { echo "no Blood checkout at $BLOOD_SRC (git clone --branch v0.0.30 https://github.com/anomalyco/blood)"; exit 1; }
 [ -f "$ROOT/build/libbmcore.a" ] || make -C "$ROOT" >/dev/null
 mkdir -p "$BLOOD_SRC/apps/bmui/vendor/lib" "$ROOT/ui-blood/bin"
 cp "$ROOT"/ui-blood/*.blood "$BLOOD_SRC/apps/bmui/"

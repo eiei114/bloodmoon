@@ -2,7 +2,7 @@
 # Builds the Blood stream window (Linux). Generates consts.blood from this machine's SDL3 and FFmpeg headers first.
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BLOOD=${BLOOD:-mise x github:anomalyco/blood@0.0.23 -- blood}
+BLOOD=${BLOOD:-mise x github:anomalyco/blood@0.0.30 -- blood}
 [ -f "$ROOT/build/libbmcore.a" ] || make -C "$ROOT" >/dev/null
 mkdir -p "$ROOT/view-blood/vendor/lib" "$ROOT/view-blood/bin"
 cp "$ROOT/build/libbmcore.a" "$ROOT/view-blood/vendor/lib/"
