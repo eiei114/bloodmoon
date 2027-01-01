@@ -160,6 +160,10 @@ pub extern service Msg {
     @indirect fn add_output(fp: u64, stream: u64, sel: u64, output: u64, kind: i64, queue: u64, error: u64) -> u8
 }
 
+// Raw memory. These six are the only places in the sender that turn an address into a pointer; the
+// functions that say `needs { std.Unsafe }` call them. They do not check the address: callers stay inside
+// blocks this program allocated, or use what an Apple API has just handed over. Why this is not safe Blood
+// is in docs/native-code.md.
 pub fn rd8(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
 pub fn wr8(a: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v) }
 pub fn rd32(a: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read() }

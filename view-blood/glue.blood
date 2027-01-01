@@ -112,6 +112,8 @@ const IN_RELEASE_ALL: u8 = 5u8
 const QUAD: [f32; 16] = [-1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
 
 // ---- raw memory ----
+// The only places in the viewer that turn an address into a pointer. They read and write fields of FFmpeg's
+// structs, at offsets tools/gen-ffi.c takes from the installed headers. See docs/native-code.md.
 
 priv fn rd_i32(addr: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(addr).read() }
 priv fn rd_u32(addr: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(addr).read() }

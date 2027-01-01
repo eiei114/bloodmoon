@@ -4,6 +4,7 @@
 Package {
     name: "bmsend"
     version: "0.1.0"
+    toolchain: "0.0.23"
     entry: "bmsend.main"
     ffi: Ffi {
         symbols: [
