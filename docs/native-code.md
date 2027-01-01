@@ -33,4 +33,4 @@ The C core is [shim/bm_common.c](../shim/bm_common.c), [shim/bm_monitor.c](../sh
 
 ## Toolchain
 
-All three packages and `mise.toml` name Blood 0.0.23. The launcher is built inside a Blood checkout, where only the workspace may name a toolchain, so `tools/build-ui-blood.sh` leaves that line out of the copy.
+All three packages and `mise.toml` name Blood 0.0.30. The launcher is built inside a Blood checkout, where only the workspace may name a toolchain, so `tools/build-ui-blood.sh` leaves that line out of the copy.

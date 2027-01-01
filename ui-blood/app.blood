@@ -274,8 +274,8 @@ priv fn run(move s: State, sh: Shell, wait_ms: u64) -> u8 needs { ui.WindowHost,
             .On { msg } => {
                 let sink = ui.dispatch_prepare(mut scene)
                 let sink_out = handle(mut s, sh, move msg, move sink)
-                ui.dispatch_commit(mut scene, move sink_out)
-                pump = .Draw
+                ui.dispatch_enqueue(mut scene, move sink_out)
+                pump = drv.after_on(mut scene)
             }
         }
     }

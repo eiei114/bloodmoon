@@ -64,7 +64,7 @@ tools/build-ui-blood.sh
 
 ランチャーでMacのアドレスを追加してクリックする。配信ウィンドウでは`Ctrl+Alt+Shift+Q`で終了、`Ctrl+Alt+Shift+X`で全画面の切り替え、`Ctrl+Alt+Shift+G`でキーボードの占有（SuperがCommandとしてMacに届く）。配信ウィンドウのフォーカスが外れると（別ウィンドウを操作、別ワークスペース、最小化）、配信は一時停止し、Mac側も画面取得と送信を止める。フォーカスが戻ると自動で再接続する。詳しくは[docs/usage.md](docs/usage.md)。
 
-[mise](https://mise.jdx.dev)を使う場合（`mise.toml`でBlood 0.0.23を固定）：
+[mise](https://mise.jdx.dev)を使う場合（`mise.toml`でBlood 0.0.30を固定）：
 
 ```sh
 mise install

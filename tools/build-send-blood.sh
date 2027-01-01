@@ -2,7 +2,7 @@
 # Builds the Blood sender (macOS, Apple silicon).
 set -e -o pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BLOOD=${BLOOD:-mise x github:anomalyco/blood@0.0.23 -- blood}
+BLOOD=${BLOOD:-mise x github:anomalyco/blood@0.0.30 -- blood}
 [ -f "$ROOT/build/libbmcore.a" ] || make -C "$ROOT" >/dev/null
 mkdir -p "$ROOT/send-blood/vendor/lib" "$ROOT/send-blood/bin"
 cp "$ROOT/build/libbmcore.a" "$ROOT/send-blood/vendor/lib/"
