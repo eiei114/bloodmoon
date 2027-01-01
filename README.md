@@ -83,6 +83,8 @@ mise run install    # login service on macOS, package under ~/.local on Linux
 | [Usage](docs/usage.md) | Launcher, settings, keys, command lines |
 | [Architecture](docs/architecture.md) | How a frame and a sound travel, the design decisions, what the key protects |
 | [Protocol](docs/protocol.md) | The datagrams |
+| [Native and unsafe code](docs/native-code.md) | What runs outside Blood's checks, and why |
+| [Security](SECURITY.md) | How to report a problem |
 | [Measurements](docs/measurements.md) | Every number and how it was taken |
 | [The rewrite relay](docs/rewrite-relay.md) | Writing each part in Rust and in Blood in turns, and what that found |
 | [Troubleshooting](docs/troubleshooting.md) | When it does not connect, show or sound |

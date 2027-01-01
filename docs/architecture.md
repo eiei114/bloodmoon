@@ -73,7 +73,7 @@ The encode time belongs to the hardware and depends on the resolution: 3.4 ms at
 - A replayed input datagram does nothing: events are numbered and applied once.
 - **Whoever has the key can see and control the Mac.** There are no per-device keys, no pairing, no forward secrecy and no user list. Treat the key file like a password, and keep the port off the open internet (a LAN or Tailscale).
 
-The datagrams themselves are in [protocol.md](protocol.md).
+The datagrams themselves are in [protocol.md](protocol.md). What is native or unsafe, and why, is in [native-code.md](native-code.md).
 
 ## Where things are
 

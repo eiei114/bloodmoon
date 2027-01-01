@@ -10,6 +10,8 @@ BLOOD=${BLOOD:-mise x github:anomalyco/blood@0.0.23 -- blood}
 [ -f "$ROOT/build/libbmcore.a" ] || make -C "$ROOT" >/dev/null
 mkdir -p "$BLOOD_SRC/apps/bmui/vendor/lib" "$ROOT/ui-blood/bin"
 cp "$ROOT"/ui-blood/*.blood "$BLOOD_SRC/apps/bmui/"
+# Inside the checkout's workspace only workspace.blood may name a toolchain, so the copy goes without that line.
+grep -v '^ *toolchain:' "$ROOT/ui-blood/package.blood" > "$BLOOD_SRC/apps/bmui/package.blood"
 cp "$ROOT/build/libbmcore.a" "$BLOOD_SRC/apps/bmui/vendor/lib/"
 cd "$BLOOD_SRC"
 if [ "$(uname -s)" = Linux ]; then export BLOOD_CC=${BLOOD_CC:-$ROOT/tools/wgpu-cc}; fi
